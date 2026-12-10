@@ -23,11 +23,17 @@ services:
       - TZ=America/New_York
       - IMMICH_ANALYZE_INTERFACE=ollama   # or llamacpp, openrouter
       - IMMICH_ANALYZE_HOSTS=http://ollama:11434
+      - IMMICH_ANALYZE_STATE_DIR=/state   # lets a restart resume instead of starting over
+    volumes:
+      - immich-analyze-state:/state
+
+volumes:   # add to the file's existing top-level volumes: section
+  immich-analyze-state:
 ```
 
-Then run `docker compose up -d immich-analyze`. A rootless Podman Quadlet setup is in the docs.
+Then run `docker compose up -d immich-analyze`. For rootless Podman, a ready-to-use Quadlet is in [`podman/`](podman/immich-analyze.container) (setup in the [docs](docs/CONFIGURATION.md#rootless-podman-with-quadlet-recommended)).
 
-If the log stops partway or the summary is missing under Podman Quadlet, systemd's journal hit its log limit. Add `LogRateLimitIntervalSec=0` to the `[Service]` section of the `.container` file to fix it.
+Invalid settings (a misspelled switch value, a non-number, a `0` where at least 1 is needed) stop the container with a message instead of being ignored.
 
 ## Documentation
 
@@ -35,6 +41,7 @@ Everything else is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 
 - [How it works and operating modes](docs/CONFIGURATION.md#how-it-works)
 - [Install: Podman Quadlet, Compose, building from source](docs/CONFIGURATION.md#install)
+- [Restarts, state and clocks](docs/CONFIGURATION.md#restarts-state-and-clocks)
 - [All settings](docs/CONFIGURATION.md#settings)
 - [Several users](docs/CONFIGURATION.md#several-users) and [existing descriptions](docs/CONFIGURATION.md#existing-descriptions)
 - [Troubleshooting](docs/CONFIGURATION.md#troubleshooting) and [development](docs/CONFIGURATION.md#development)
