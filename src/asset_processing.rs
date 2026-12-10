@@ -1,5 +1,5 @@
 use crate::{
-    args::ThumbnailSize,
+    args::{OverwritePolicy, ThumbnailSize},
     config::ProcessingContext,
     error::AnalysisError,
     health::mark_activity,
@@ -8,13 +8,14 @@ use crate::{
     progress::{Indicator, format_duration},
     prompt_enricher::enrich_prompt_if_needed,
     slots::{Lane, Slots},
+    state::Checkpoint,
     utils::{
         OverwriteDecision, blocked_marker_text, build_final_description, check_overwrite_policy,
     },
 };
 use bytes::Bytes;
 use futures::stream::{self, StreamExt as _};
-use log::{debug, info};
+use log::{debug, info, warn};
 use std::{
     collections::BTreeMap,
     sync::Arc,
@@ -31,6 +32,7 @@ async fn process_asset_with_existing_check(
     thumbnail_size: ThumbnailSize,
     progress: &Mutex<Indicator>,
 ) -> Result<ImageAnalysisResult, AnalysisError> {
+    skip_if_checkpointed(ctx, asset_id)?;
     let existing_description =
         match check_overwrite_policy(ctx.immich_api_provider, &asset_id, ctx.overwrite_policy)
             .await?
@@ -83,18 +85,7 @@ async fn process_asset(
         Err(err) => return Err(err),
     };
 
-    let final_description = build_final_description(
-        &analysis,
-        ctx.immich_api_provider,
-        ctx.keeps_human_text(),
-        existing_description,
-        ctx.disable_ai_wrapper,
-    )
-    .await?;
-
-    ctx.immich_api_provider
-        .update_description(&analysis.asset_id, &final_description)
-        .await?;
+    write_description(ctx, &analysis, existing_description).await?;
 
     if rejected {
         return Err(AnalysisError::PermanentlyRejected {
@@ -104,6 +95,98 @@ async fn process_asset(
     }
 
     Ok(analysis)
+}
+
+/// Skips an asset that the current overwrite-all pass already rewrote before a restart.
+///
+/// # Errors
+/// [`AnalysisError::AlreadyProcessed`] when `ctx`'s checkpoint lists the asset.
+pub fn skip_if_checkpointed(
+    ctx: &ProcessingContext<'_>,
+    asset_id: Uuid,
+) -> Result<(), AnalysisError> {
+    if ctx
+        .checkpoint
+        .is_some_and(|checkpoint| checkpoint.contains(&asset_id))
+    {
+        Err(AnalysisError::AlreadyProcessed { asset_id })
+    } else {
+        Ok(())
+    }
+}
+
+/// Writes `analysis` to Immich, shared by batch and monitor mode.
+///
+/// The asset was read when it was picked, but the analysis takes a minute or more. Before
+/// writing, the description is read again and the overwrite policy re-applied, so text typed
+/// in Immich (or written by a second instance) in the meantime is not silently replaced:
+/// with `none`, an asset that got a description is left alone; with `missing-ai`, the current
+/// human text is the one kept. Policy `all` needs no re-check: it replaces the description by
+/// design, and with `--preserve-human` [`build_final_description`] reads the current text
+/// anyway. Immich has no conditional update, so a sub-second window remains.
+///
+/// A successful write is recorded in the overwrite-all checkpoint, if there is one.
+///
+/// # Errors
+/// [`AnalysisError::AlreadyProcessed`] when the re-check finds the asset no longer needs a
+/// description, and every error of the re-check, [`build_final_description`] and
+/// [`ApiProvider::update_description`]. Nothing is written when the re-check fails.
+pub async fn write_description(
+    ctx: &ProcessingContext<'_>,
+    analysis: &ImageAnalysisResult,
+    existing_description: Option<String>,
+) -> Result<(), AnalysisError> {
+    let asset_id = analysis.asset_id;
+    let existing = recheck_before_write(ctx, asset_id, existing_description).await?;
+    let final_description = build_final_description(
+        analysis,
+        ctx.immich_api_provider,
+        ctx.keeps_human_text(),
+        existing,
+        ctx.disable_ai_wrapper,
+    )
+    .await?;
+
+    ctx.immich_api_provider
+        .update_description(&asset_id, &final_description)
+        .await?;
+
+    if let Some(checkpoint) = ctx.checkpoint
+        && let Err(err) = checkpoint.record(asset_id)
+    {
+        warn!(
+            "Could not record {asset_id} in {}: {err}. A restart rewrites it once more",
+            checkpoint.path().display()
+        );
+    }
+    Ok(())
+}
+
+/// The description to build on, read again right before the write (see [`write_description`]).
+async fn recheck_before_write(
+    ctx: &ProcessingContext<'_>,
+    asset_id: Uuid,
+    decided: Option<String>,
+) -> Result<Option<String>, AnalysisError> {
+    if ctx.overwrite_policy == OverwritePolicy::All {
+        return Ok(decided);
+    }
+    let label = ctx.immich_api_provider.asset_label(&asset_id);
+    match check_overwrite_policy(ctx.immich_api_provider, &asset_id, ctx.overwrite_policy).await? {
+        OverwriteDecision::AnalyzeFresh => Ok(None),
+        OverwriteDecision::PreserveExisting(current) => {
+            if decided.as_deref() != Some(current.as_str()) {
+                info!("The description of {label} changed during analysis; keeping the new text");
+            }
+            Ok(Some(current))
+        }
+        OverwriteDecision::Skip | OverwriteDecision::SkipBlocked { .. } => {
+            warn!(
+                "{label} got a description while it was being analyzed; left unchanged (the new analysis is discarded)"
+            );
+            Err(AnalysisError::AlreadyProcessed { asset_id })
+        }
+    }
 }
 
 /// The progress message for one finished asset, shared by batch and monitor mode.
@@ -155,12 +238,14 @@ pub async fn process_assets_concurrently(
         progress,
         host_manager,
         None,
+        None,
     )
     .await
 }
 
 /// Like [`process_assets_concurrently`], but every asset first waits for a [`Lane::Batch`] slot
-/// from `slots`.
+/// from `slots`, and assets in `checkpoint` (an overwrite-all pass resumed after a restart)
+/// are skipped.
 ///
 /// Combined mode shares one [`Slots`] between the batch pass and the monitor, so both together
 /// stay within `--max-concurrent` and take turns when both have work.
@@ -171,7 +256,9 @@ pub async fn process_assets_concurrently_with_slots(
     progress: Arc<Mutex<Indicator>>,
     host_manager: Arc<HostManager>,
     slots: Option<Arc<Slots>>,
+    checkpoint: Option<Arc<Checkpoint>>,
 ) -> Vec<(String, Result<ImageAnalysisResult, AnalysisError>)> {
+    let pass_checkpoint = checkpoint.as_deref();
     stream::iter(assets.into_iter().map(|asset| {
         let asset_slots = slots.clone();
         let prompt = args.prompt.clone();
@@ -197,7 +284,8 @@ pub async fn process_assets_concurrently_with_slots(
                 args.preserve_human,
                 args.disable_ai_wrapper,
             )
-            .with_tag_limit(args.limit_tags);
+            .with_tag_limit(args.limit_tags)
+            .with_checkpoint(pass_checkpoint);
 
             let result = process_asset_with_existing_check(
                 &ctx,
@@ -223,7 +311,9 @@ pub async fn process_assets_concurrently_with_slots(
             (asset_id.to_string(), result)
         }
     }))
-    .buffer_unordered(args.max_concurrent)
+    // `buffer_unordered(0)` would never poll anything; the argument parser rejects 0, and
+    // this guards library callers.
+    .buffer_unordered(args.max_concurrent.max(1))
     .collect::<Vec<_>>()
     .await
 }

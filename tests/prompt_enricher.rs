@@ -296,3 +296,41 @@ fn leap_day_birthdays_count_from_march_first_in_other_years() {
         Some(24)
     );
 }
+
+#[test]
+fn age_lookup_never_panics_on_a_multibyte_date() {
+    // The tenth byte falls inside `é`; slicing with `[..10]` would panic.
+    assert_eq!(calculate_age(Some("2000-01-01"), Some("2023-01-0é")), None);
+    assert_eq!(calculate_age(Some("2000-01-01"), Some("2023")), None);
+}
+
+#[test]
+fn date_taken_prefers_immichs_local_wall_time() {
+    use immich_analyze::prompt_enricher::date_taken;
+
+    // Immich sends `localDateTime` with a `Z` that is not UTC: it is the local wall time.
+    assert_eq!(
+        date_taken(
+            Some("2024-05-01T13:00:00.000Z"),
+            Some("2024-05-01T17:00:00.000Z"),
+            Some("2024-05-02T00:00:00.000Z"),
+        )
+        .as_deref(),
+        Some("2024-05-01 13:00 (local time)")
+    );
+    // Without it, the real UTC instant is labeled as UTC.
+    assert_eq!(
+        date_taken(None, Some("2024-04-30T18:22:00+00:00"), None).as_deref(),
+        Some("2024-04-30 18:22 UTC")
+    );
+    assert_eq!(
+        date_taken(Some("  "), None, Some("2024-04-30T18:22:00.000Z")).as_deref(),
+        Some("2024-04-30 18:22 UTC")
+    );
+    // Unparseable values pass through; nothing at all gives no line.
+    assert_eq!(
+        date_taken(Some("someday"), None, None).as_deref(),
+        Some("someday")
+    );
+    assert_eq!(date_taken(None, None, None), None);
+}

@@ -4,11 +4,12 @@
 use clap::Parser as _;
 use immich_analyze::{
     args::{Args, Interface},
-    asset_processing::process_assets_concurrently,
+    asset_processing::{process_assets_concurrently, process_assets_concurrently_with_slots},
     error::AnalysisError,
     host_manager::{HostManager, ImageAnalysisResult},
     immich_api::{ApiProvider, AssetRef},
     progress::Indicator,
+    state::{Checkpoint, StateDir},
 };
 use serde_json::json;
 use std::{io::Cursor, num::NonZeroU32, sync::Arc, time::Duration};
@@ -59,6 +60,15 @@ async fn run_batch(
     server: &MockServer,
     extra_args: &[&str],
 ) -> (Result<ImageAnalysisResult, AnalysisError>, u64) {
+    run_batch_with_checkpoint(server, extra_args, None).await
+}
+
+/// [`run_batch`] with an overwrite-all checkpoint.
+async fn run_batch_with_checkpoint(
+    server: &MockServer,
+    extra_args: &[&str],
+    checkpoint: Option<Arc<Checkpoint>>,
+) -> (Result<ImageAnalysisResult, AnalysisError>, u64) {
     let args = Args::try_parse_from(std::iter::once(&"immich-analyze").chain(extra_args))
         .expect("arguments parse successfully");
     let api = ApiProvider::new(&server.uri(), &["test-key".to_owned()]).expect("valid provider");
@@ -76,14 +86,27 @@ async fn run_batch(
     ));
     let progress = Arc::new(Mutex::new(Indicator::new(1, "done")));
 
-    let mut results = process_assets_concurrently(
-        vec![AssetRef { id: ASSET }],
-        &api,
-        &args,
-        Arc::clone(&progress),
-        hosts,
-    )
-    .await;
+    let mut results = if checkpoint.is_some() {
+        process_assets_concurrently_with_slots(
+            vec![AssetRef { id: ASSET }],
+            &api,
+            &args,
+            Arc::clone(&progress),
+            hosts,
+            None,
+            checkpoint,
+        )
+        .await
+    } else {
+        process_assets_concurrently(
+            vec![AssetRef { id: ASSET }],
+            &api,
+            &args,
+            Arc::clone(&progress),
+            hosts,
+        )
+        .await
+    };
 
     let (_, result) = results.pop().expect("one result per asset");
     let done = progress.lock().await.current;
@@ -209,4 +232,145 @@ async fn missing_ai_keeps_human_text_without_preserve_human() {
     let (result, _) = run_batch(&server, &["-O", "missing-ai"]).await;
 
     assert_eq!(result.expect("analysis succeeds").description, "a cake");
+}
+
+/// Serves [`ASSET`] with `before` on the first read and `after` on every later one: a caption
+/// typed in Immich while the model was busy.
+async fn immich_with_description_changing(before: Option<&str>, after: &str) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/assets/{ASSET}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": ASSET,
+            "exifInfo": { "description": before }
+        })))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/assets/{ASSET}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": ASSET,
+            "exifInfo": { "description": after }
+        })))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    mount_thumbnail(&server, thumbnail(), 1).await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"message": {"content": "a cake"}})),
+        )
+        .mount(&server)
+        .await;
+    server
+}
+
+/// With policy `none`, a caption typed during the analysis wins: nothing is written.
+#[tokio::test]
+async fn a_caption_typed_during_analysis_is_not_overwritten() {
+    let server = immich_with_description_changing(None, "typed meanwhile").await;
+    Mock::given(method("PUT"))
+        .and(path(format!("/api/assets/{ASSET}")))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let (result, done) = run_batch(&server, &[]).await;
+
+    assert!(matches!(
+        result,
+        Err(AnalysisError::AlreadyProcessed { .. })
+    ));
+    assert_eq!(done, 1);
+}
+
+/// With `missing-ai`, the caption as it is at write time is the one kept.
+#[tokio::test]
+async fn missing_ai_keeps_the_caption_as_edited_during_analysis() {
+    let server = immich_with_description_changing(Some("Grandma"), "Grandma's 80th").await;
+    Mock::given(method("PUT"))
+        .and(path(format!("/api/assets/{ASSET}")))
+        .and(body_json(json!({
+            "description": "Grandma's 80th\n\n[AI]\na cake\n[/AI]"
+        })))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (result, _) = run_batch(&server, &["-O", "missing-ai"]).await;
+
+    assert_eq!(result.expect("analysis succeeds").description, "a cake");
+}
+
+fn state_dir(name: &str) -> StateDir {
+    let dir = std::env::temp_dir().join(format!(
+        "immich-analyze-batch-{}-{name}",
+        std::process::id()
+    ));
+    let _: std::io::Result<()> = std::fs::remove_dir_all(&dir);
+    StateDir::open(&dir).expect("temporary state directory is usable")
+}
+
+/// After a restart, an overwrite-all pass skips what it already rewrote, without even
+/// reading the asset.
+#[tokio::test]
+async fn an_overwrite_all_pass_skips_checkpointed_assets() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let checkpoint = state_dir("skip")
+        .open_checkpoint("fingerprint")
+        .expect("checkpoint opens");
+    checkpoint.record(ASSET).expect("checkpoint is writable");
+
+    let (result, done) =
+        run_batch_with_checkpoint(&server, &["-O", "all"], Some(Arc::new(checkpoint))).await;
+
+    assert!(matches!(
+        result,
+        Err(AnalysisError::AlreadyProcessed { .. })
+    ));
+    assert_eq!(done, 1);
+}
+
+#[tokio::test]
+async fn an_overwrite_all_pass_records_each_write() {
+    let server = immich_with_asset(Some("[AI]\nold\n[/AI]"), 1).await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"message": {"content": "a cat"}})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(format!("/api/assets/{ASSET}")))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let state = state_dir("record");
+    let checkpoint = Arc::new(
+        state
+            .open_checkpoint("fingerprint")
+            .expect("checkpoint opens"),
+    );
+
+    let (result, _) =
+        run_batch_with_checkpoint(&server, &["-O", "all"], Some(Arc::clone(&checkpoint))).await;
+
+    result.expect("analysis succeeds");
+    assert!(checkpoint.contains(&ASSET));
+    let reopened = state
+        .open_checkpoint("fingerprint")
+        .expect("checkpoint reopens");
+    assert!(reopened.contains(&ASSET), "the record survives a restart");
 }

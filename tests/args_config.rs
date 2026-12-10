@@ -159,3 +159,56 @@ fn tag_limit_defaults_to_300_and_reaches_the_monitor_config() {
     }
     assert!(try_parse(&["--limit-tags", "-1"]).is_err());
 }
+
+/// Zero would crash (`tokio::time::interval(0)` panics), hang (`buffer_unordered(0)` never
+/// polls) or busy-loop, so these settings must be at least 1.
+#[test]
+fn zero_is_rejected_where_it_would_crash_hang_or_spin() {
+    for flag in [
+        "--api-poll-interval",
+        "--max-concurrent",
+        "--timeout",
+        "--immich-timeout",
+        "--wait-retry-interval",
+    ] {
+        assert!(
+            try_parse(&[flag, "0"]).is_err(),
+            "{flag} 0 must be rejected"
+        );
+        assert!(try_parse(&[flag, "1"]).is_ok(), "{flag} 1 must be accepted");
+    }
+}
+
+#[test]
+fn list_entries_are_trimmed_and_empty_or_repeated_ones_dropped() {
+    let mut args = parse(&[
+        "--immich-api-keys",
+        "key-one, key-two,,key-one,",
+        "--hosts",
+        " http://a:11434 ,http://b:11434,",
+    ]);
+
+    args.normalize();
+
+    assert_eq!(args.immich_api_keys, ["key-one", "key-two"]);
+    assert_eq!(args.hosts, ["http://a:11434", "http://b:11434"]);
+}
+
+/// Without `[AI]` markers every asset looks undescribed to `missing-ai`, so each run would
+/// replace every description, human captions included.
+#[test]
+fn validation_rejects_disabled_ai_wrapper_with_missing_ai() {
+    let args = parse(&["--disable-ai-wrapper", "-O", "missing-ai"]);
+
+    assert!(validate_args(&args).is_err());
+    assert!(validate_args(&parse(&["--disable-ai-wrapper", "-O", "all"])).is_ok());
+}
+
+#[test]
+fn state_dir_is_optional() {
+    assert!(parse(&[]).state_dir.is_none());
+    assert_eq!(
+        parse(&["--state-dir", "/state"]).state_dir.as_deref(),
+        Some(std::path::Path::new("/state"))
+    );
+}

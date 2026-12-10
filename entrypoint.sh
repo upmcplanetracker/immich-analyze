@@ -3,9 +3,13 @@
 # immich-analyze command line arguments, then replaces itself with the binary.
 #
 # IMMICH_API_URL, IMMICH_API_KEY, IMMICH_ANALYZE_API_KEY,
-# IMMICH_ANALYZE_MONITOR_RETRY_ATTEMPTS, IMMICH_ANALYZE_LIMIT_TAGS and
-# IMMICH_ANALYZE_IMMICH_TIMEOUT are read from the environment by the binary
-# itself, so they are not turned into arguments here.
+# IMMICH_ANALYZE_MONITOR_RETRY_ATTEMPTS, IMMICH_ANALYZE_LIMIT_TAGS,
+# IMMICH_ANALYZE_IMMICH_TIMEOUT and IMMICH_ANALYZE_STATE_DIR are read from the
+# environment by the binary itself, so they are not turned into arguments here.
+#
+# Settings are checked strictly: a value that cannot be understood stops the
+# container instead of being skipped. A skipped IMMICH_ANALYZE_PRESERVE_HUMAN=TRUE
+# would, with overwrite policy "all", silently replace human-written captions.
 set -euo pipefail
 
 export RUST_LOG="${RUST_LOG:-info}"
@@ -18,36 +22,90 @@ die() {
     exit 1
 }
 
-# add_value ENV_NAME FLAG: passes "FLAG value" when the variable is non-empty.
+# add_value ENV_NAME FLAG: passes "FLAG value" when the variable is non-empty,
+# without surrounding whitespace.
 add_value() {
-    local value="${!1:-}"
+    local value
+    value="$(trimmed "${!1:-}")"
     if [[ -n "$value" ]]; then
         args+=("$2" "$value")
     fi
 }
 
+# trimmed VALUE: VALUE without surrounding whitespace (env files often carry a
+# trailing space or a Windows line ending).
+trimmed() {
+    local value="$1"
+    value="${value#"${value%%[![:space:]]*}"}"
+    printf '%s' "${value%"${value##*[![:space:]]}"}"
+}
+
 # add_number ENV_NAME FLAG: like add_value, but only for non-negative integers.
-# Anything else is reported and skipped, leaving the binary's default in effect.
+# Anything else stops the container.
 add_number() {
-    local value="${!1:-}"
+    local value
+    value="$(trimmed "${!1:-}")"
     if [[ -z "$value" ]]; then
         return
     fi
     if [[ "$value" =~ ^[0-9]+$ ]]; then
         args+=("$2" "$value")
     else
-        echo "WARNING: ignoring $1: not a non-negative integer (got: $value)" >&2
+        die "$1 must be a non-negative whole number (got: ${!1})"
     fi
 }
 
-# add_switch ENV_NAME TRIGGER FLAG: passes FLAG when the variable equals TRIGGER.
+# bool_value ENV_NAME: prints "true", "false", or nothing when unset/empty.
+# Accepts true/false, yes/no, on/off and 1/0 in any case; anything else stops
+# the container.
+bool_value() {
+    local value
+    value="$(trimmed "${!1:-}")"
+    case "${value,,}" in
+        "") ;;
+        true | yes | on | 1) echo true ;;
+        false | no | off | 0) echo false ;;
+        *) die "$1 must be true or false (got: ${!1})" ;;
+    esac
+}
+
+# add_switch ENV_NAME TRIGGER FLAG: passes FLAG when the variable means TRIGGER
+# (true or false).
 add_switch() {
-    if [[ "${!1:-}" == "$2" ]]; then
+    local value
+    value="$(bool_value "$1")" || exit 1
+    if [[ "$value" == "$2" ]]; then
         args+=("$3")
     fi
 }
 
+# Every IMMICH_ANALYZE_* variable this image understands. Anything else with that
+# prefix is most likely a typo, and its setting would silently not apply.
+known_vars=(
+    IMMICH_ANALYZE_API_KEY IMMICH_ANALYZE_API_POLL_INTERVAL
+    IMMICH_ANALYZE_BREAKER_FAILURE_THRESHOLD IMMICH_ANALYZE_BREAKER_MAX_COOLDOWN
+    IMMICH_ANALYZE_DATA_ACCESS_MODE IMMICH_ANALYZE_DISABLE_AI_WRAPPER
+    IMMICH_ANALYZE_ENRICH_PROMPT IMMICH_ANALYZE_HEALTH_PORT IMMICH_ANALYZE_HOSTS
+    IMMICH_ANALYZE_IMMICH_NOTIFICATIONS IMMICH_ANALYZE_IMMICH_TIMEOUT
+    IMMICH_ANALYZE_INTERFACE IMMICH_ANALYZE_LIMIT_TAGS IMMICH_ANALYZE_MAX_CONCURRENT
+    IMMICH_ANALYZE_MAX_IMAGE_SIZE IMMICH_ANALYZE_MAX_RETRIES IMMICH_ANALYZE_MODE
+    IMMICH_ANALYZE_MODEL_NAME IMMICH_ANALYZE_MONITOR_RETRY_ATTEMPTS
+    IMMICH_ANALYZE_NO_FINAL_OUTPUT IMMICH_ANALYZE_OLLAMA_HOSTS
+    IMMICH_ANALYZE_OVERWRITE_EXISTING IMMICH_ANALYZE_OVERWRITE_POLICY
+    IMMICH_ANALYZE_PREFLIGHT_MODEL_CHECK IMMICH_ANALYZE_PRESERVE_HUMAN
+    IMMICH_ANALYZE_PROMPT IMMICH_ANALYZE_RETRY_DELAY_SECONDS IMMICH_ANALYZE_STATE_DIR
+    IMMICH_ANALYZE_THUMBNAIL_SIZE IMMICH_ANALYZE_TIMEOUT IMMICH_ANALYZE_UNAVAILABLE_DURATION
+    IMMICH_ANALYZE_WAIT_FOR_IMMICH IMMICH_ANALYZE_WAIT_RETRY_INTERVAL
+    IMMICH_ANALYZE_WAIT_TIMEOUT
+)
+
 # --- Validation --------------------------------------------------------------
+for name in $(compgen -e); do
+    if [[ "$name" == IMMICH_ANALYZE_* && " ${known_vars[*]} " != *" $name "* ]]; then
+        echo "WARNING: unknown setting $name is ignored (misspelled?)" >&2
+    fi
+done
+
 if [[ -n "${IMMICH_ANALYZE_DATA_ACCESS_MODE:-}" && "${IMMICH_ANALYZE_DATA_ACCESS_MODE}" != "immich-api" ]]; then
     die "IMMICH_ANALYZE_DATA_ACCESS_MODE is outdated; remove it (Immich API mode is always used)"
 fi
@@ -57,7 +115,8 @@ if [[ -z "${IMMICH_API_URL:-}" || -z "${IMMICH_API_KEY:-}" ]]; then
 fi
 
 # --- Mode --------------------------------------------------------------------
-mode="${IMMICH_ANALYZE_MODE:-combined}"
+mode="$(trimmed "${IMMICH_ANALYZE_MODE:-combined}")"
+mode="${mode,,}"
 case "$mode" in
     monitor) args+=("--monitor") ;;
     combined) args+=("--combined") ;;
@@ -76,7 +135,7 @@ add_value IMMICH_ANALYZE_MODEL_NAME --model-name
 add_value IMMICH_ANALYZE_THUMBNAIL_SIZE --thumbnail-size
 add_value IMMICH_ANALYZE_PROMPT --prompt
 
-if [[ -n "${IMMICH_ANALYZE_OVERWRITE_POLICY:-}" ]]; then
+if [[ -n "$(trimmed "${IMMICH_ANALYZE_OVERWRITE_POLICY:-}")" ]]; then
     add_value IMMICH_ANALYZE_OVERWRITE_POLICY --overwrite-policy
 else
     add_switch IMMICH_ANALYZE_OVERWRITE_EXISTING true --overwrite-existing

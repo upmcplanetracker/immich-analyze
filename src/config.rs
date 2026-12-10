@@ -3,6 +3,7 @@ use crate::{
     host_manager::HostManager,
     immich_api::ApiProvider,
     prompt_enricher::DEFAULT_TAG_LIMIT,
+    state::Checkpoint,
 };
 
 #[derive(Debug, Clone)]
@@ -52,6 +53,9 @@ pub struct ProcessingContext<'a> {
     pub tag_limit: usize,
     pub preserve_human: bool,
     pub disable_ai_wrapper: bool,
+    /// Assets already rewritten in the current overwrite-all pass (`--state-dir` with
+    /// `--overwrite-policy all`); they are skipped, and every write is recorded.
+    pub checkpoint: Option<&'a Checkpoint>,
 }
 
 impl<'a> ProcessingContext<'a> {
@@ -74,7 +78,15 @@ impl<'a> ProcessingContext<'a> {
             tag_limit: DEFAULT_TAG_LIMIT,
             preserve_human,
             disable_ai_wrapper,
+            checkpoint: None,
         }
+    }
+
+    /// Sets the overwrite-all checkpoint, see [`Self::checkpoint`].
+    #[must_use]
+    pub const fn with_checkpoint(mut self, checkpoint: Option<&'a Checkpoint>) -> Self {
+        self.checkpoint = checkpoint;
+        self
     }
 
     /// Whether human-written text in an existing description survives the update.

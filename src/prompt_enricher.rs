@@ -1,5 +1,5 @@
 use crate::{config::ProcessingContext, utils::human_text};
-use chrono::{Datelike as _, Month, NaiveDate};
+use chrono::{DateTime, Datelike as _, Month, NaiveDate};
 use log::{debug, warn};
 use uuid::Uuid;
 
@@ -333,12 +333,10 @@ fn is_date_tag(tag: &str) -> bool {
 #[must_use]
 pub fn calculate_age(birth_date: Option<&str>, photo_date: Option<&str>) -> Option<u32> {
     let birth = NaiveDate::parse_from_str(birth_date?, "%Y-%m-%d").ok()?;
-    let photo_str = photo_date?;
-    let photo = if photo_str.len() >= 10 {
-        NaiveDate::parse_from_str(&photo_str[..10], "%Y-%m-%d").ok()?
-    } else {
-        return None;
-    };
+    // `get` instead of slicing: a date string with a multi-byte character in its first ten
+    // bytes would make `[..10]` panic, which with `panic = "abort"` kills the whole process
+    // and, on restart, hits the same asset again.
+    let photo = NaiveDate::parse_from_str(photo_date?.get(..10)?, "%Y-%m-%d").ok()?;
 
     let age_years = photo.year().checked_sub(birth.year())?;
     let birthday_this_year = birth
@@ -349,6 +347,43 @@ pub fn calculate_age(birth_date: Option<&str>, photo_date: Option<&str>) -> Opti
     } else {
         u32::try_from(age_years).ok()
     }
+}
+
+/// `value` trimmed, or `None` when it is missing or blank.
+fn present(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|text| !text.is_empty())
+}
+
+/// The "Date taken" line of an enriched prompt.
+///
+/// Immich's `localDateTime` is the wall-clock time where the photo was taken, sent with a `Z`
+/// that does not mean UTC; it is shown as such (`2024-05-01 13:00 (local time)`). Only when it
+/// is missing do `dateTimeOriginal` and then `fileCreatedAt`, real UTC instants, stand in
+/// (`2024-04-30 18:22 UTC`). Passing a UTC instant as if it were the local time would give
+/// the model the wrong time of day (an afternoon photo described as taken at night).
+/// Unparseable values are passed through as Immich sent them.
+#[must_use]
+pub fn date_taken(
+    local_date_time: Option<&str>,
+    date_time_original: Option<&str>,
+    file_created_at: Option<&str>,
+) -> Option<String> {
+    if let Some(local) = present(local_date_time) {
+        return Some(DateTime::parse_from_rfc3339(local).map_or_else(
+            |_| local.to_owned(),
+            |parsed| {
+                format!(
+                    "{} (local time)",
+                    parsed.naive_utc().format("%Y-%m-%d %H:%M")
+                )
+            },
+        ));
+    }
+    let instant = present(date_time_original).or_else(|| present(file_created_at))?;
+    Some(DateTime::parse_from_rfc3339(instant).map_or_else(
+        |_| instant.to_owned(),
+        |parsed| format!("{} UTC", parsed.naive_utc().format("%Y-%m-%d %H:%M")),
+    ))
 }
 
 pub async fn enrich_prompt_if_needed(
@@ -392,10 +427,16 @@ pub async fn enrich_prompt_if_needed(
                 .with_resolution(metadata.width, metadata.height)
                 .with_mime_type(metadata.original_mime_type);
 
-            if let Some(exif) = metadata.exif_info {
-                let created_at = exif.date_time_original.or(metadata.file_created_at);
-                context = context.with_created_at(created_at);
+            context = context.with_created_at(date_taken(
+                metadata.local_date_time.as_deref(),
+                metadata
+                    .exif_info
+                    .as_ref()
+                    .and_then(|exif| exif.date_time_original.as_deref()),
+                metadata.file_created_at.as_deref(),
+            ));
 
+            if let Some(exif) = metadata.exif_info {
                 let location_parts: Vec<String> = [exif.city, exif.state, exif.country]
                     .into_iter()
                     .flatten()
@@ -423,8 +464,6 @@ pub async fn enrich_prompt_if_needed(
                     // Only the human-written part: feeding the previous `[AI]` answer (or a
                     // blocked marker) back in makes re-analysis echo the old description.
                     .with_exif_description(exif.description.as_deref().and_then(human_text));
-            } else {
-                context = context.with_created_at(metadata.file_created_at);
             }
 
             let dropped = context
