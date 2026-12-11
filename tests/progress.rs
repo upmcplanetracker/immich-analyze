@@ -372,3 +372,92 @@ fn large_monitor_bursts_throttle_skips_but_small_ones_list_them() {
         "described assets are always logged"
     );
 }
+
+#[test]
+fn a_monitor_burst_shows_each_users_count_and_summarizes_them_at_the_end() {
+    let now = Instant::now();
+    let mut progress = MonitorBurst::new(10);
+
+    progress.add_for(Some("Eric Rickin"), 1);
+    let burst = progress.burst().expect("a burst started");
+    assert_eq!(
+        burst.status_line(burst.start_time),
+        "Monitor [  0%] 0/1 (0s, ETA: …) - Eric Rickin 0/1"
+    );
+
+    // A second user's upload joins the same burst.
+    progress.add_for(Some("Melissa Marks"), 2);
+    assert_eq!(
+        progress.burst().map(|burst| burst.detail.as_str()),
+        Some("Eric Rickin 0/1, Melissa Marks 0/2")
+    );
+
+    assert_eq!(
+        progress.finish_one_for(
+            Some("Eric Rickin"),
+            "success",
+            "done a",
+            now,
+            evening(21, 5, 0)
+        ),
+        None
+    );
+    assert_eq!(
+        progress.burst().map(|burst| burst.detail.as_str()),
+        Some("Eric Rickin 1/1, Melissa Marks 0/2")
+    );
+    assert_eq!(
+        progress.finish_one_for(
+            Some("Melissa Marks"),
+            "skipped",
+            "skip b",
+            now,
+            evening(21, 5, 1)
+        ),
+        None
+    );
+    progress.set_next_check(evening(21, 15, 0));
+    let lines = progress
+        .finish_one_for(
+            Some("Melissa Marks"),
+            "failed",
+            "error c",
+            now,
+            evening(21, 5, 2),
+        )
+        .expect("the last asset ends the burst");
+
+    assert_eq!(
+        lines,
+        [
+            "Monitor: Eric Rickin: 1 successful, 0 failed, 0 skipped, 0 blocked (1 total)",
+            "Monitor: Melissa Marks: 0 successful, 1 failed, 1 skipped, 0 blocked (2 total)",
+            "Monitor: all caught up, waiting for new uploads (checking every 10s, next check at 21:15:00; next log update at 22:05:10)",
+        ]
+    );
+
+    // The next burst starts from zero.
+    progress.add_for(Some("Melissa Marks"), 1);
+    assert_eq!(
+        progress.burst().map(|burst| burst.detail.as_str()),
+        Some("Melissa Marks 0/1")
+    );
+}
+
+/// With a single API key nobody is named: the line and the end of the burst are as before.
+#[test]
+fn a_monitor_burst_without_owners_is_unchanged() {
+    let now = Instant::now();
+    let mut progress = MonitorBurst::new(10);
+    progress.add_for(None, 1);
+    let burst = progress.burst().expect("a burst");
+    assert_eq!(
+        burst.status_line(burst.start_time),
+        "Monitor [  0%] 0/1 (0s, ETA: …)"
+    );
+    progress.set_next_check(evening(21, 15, 0));
+    let lines = progress
+        .finish_one_for(None, "success", "done", now, evening(21, 5, 0))
+        .expect("the burst ends");
+    assert_eq!(lines.len(), 1, "only the waiting line");
+}
