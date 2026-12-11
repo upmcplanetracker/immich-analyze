@@ -1,6 +1,6 @@
 use crate::prompt_enricher::DEFAULT_TAG_LIMIT;
 use clap::{Parser, ValueEnum};
-use std::num::NonZeroU32;
+use std::{num::NonZeroU32, path::PathBuf};
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[value(rename_all = "lower")]
@@ -83,8 +83,8 @@ pub struct Args {
         hide_env_values = true
     )]
     pub immich_api_keys: Vec<String>,
-    /// API poll interval in seconds
-    #[arg(long, default_value_t = 10)]
+    /// API poll interval in seconds (at least 1)
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
     pub api_poll_interval: u32,
     /// Monitor mode: how many times to retry an asset that failed with a transient error
     /// (Immich or AI host unreachable, 5xx, timeout), with exponential backoff. 0 disables retries
@@ -125,8 +125,8 @@ pub struct Args {
     /// Disable the startup model existence check against the configured AI hosts
     #[arg(long, default_value_t = false)]
     pub no_preflight_model_check: bool,
-    /// Maximum number of concurrent requests
-    #[arg(long, default_value_t = 4)]
+    /// Maximum number of concurrent requests (at least 1)
+    #[arg(long, default_value_t = 4, value_parser = parse_at_least_one)]
     pub max_concurrent: usize,
     /// Circuit breaker cooldown in seconds after a host first trips; doubles on each further
     /// trip up to --breaker-max-cooldown
@@ -141,12 +141,17 @@ pub struct Args {
     #[arg(long, default_value_t = 600)]
     pub breaker_max_cooldown: u64,
     /// AI request timeout in seconds (one analysis, including time queued in the model server).
-    /// The health endpoint allows this plus 60 s without activity
-    #[arg(long, default_value_t = 300)]
+    /// The health endpoint allows this plus 60 s without activity. At least 1
+    #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
     pub timeout: u64,
     /// Timeout in seconds for each Immich API request, including the thumbnail download.
-    /// Raise it for --thumbnail-size fullsize over a slow connection
-    #[arg(long, env = "IMMICH_ANALYZE_IMMICH_TIMEOUT", default_value_t = 60)]
+    /// Raise it for --thumbnail-size fullsize over a slow connection. At least 1
+    #[arg(
+        long,
+        env = "IMMICH_ANALYZE_IMMICH_TIMEOUT",
+        default_value_t = 60,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
     pub immich_timeout: u64,
     /// Prompt for generating image description
     #[arg(
@@ -191,15 +196,54 @@ pub struct Args {
     /// Maximum time in seconds to wait for Immich to become available (0 = no limit)
     #[arg(long, default_value_t = 120)]
     pub wait_timeout: u64,
-    /// Interval in seconds between retry attempts when waiting for Immich
-    #[arg(long, default_value_t = 5)]
+    /// Interval in seconds between retry attempts when waiting for Immich (at least 1)
+    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..))]
     pub wait_retry_interval: u64,
     /// Port for health check HTTP server (0 to disable)
     #[arg(long, default_value_t = 3000)]
     pub health_port: u16,
+    /// Directory for state that must survive a restart: the monitor's resume point, and with
+    /// --overwrite-policy all the assets already rewritten in the current pass. Without it, a
+    /// restart in monitor mode misses uploads made while the app was down, and a restart with
+    /// policy all starts the whole pass over
+    #[arg(long, env = "IMMICH_ANALYZE_STATE_DIR")]
+    pub state_dir: Option<PathBuf>,
+}
+
+/// Parses a count that must be at least 1 (`--max-concurrent`).
+///
+/// # Errors
+/// Returns a message when `value` is not a whole number of at least 1.
+pub fn parse_at_least_one(value: &str) -> Result<usize, String> {
+    match value.trim().parse::<usize>() {
+        Ok(0) => Err("must be at least 1".to_owned()),
+        Ok(count) => Ok(count),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+/// Splits comma-separated list entries as the user wrote them into clean values: surrounding
+/// whitespace removed, empty entries (from `a,,b` or a trailing comma) and repeats dropped.
+#[must_use]
+pub fn clean_list(values: &[String]) -> Vec<String> {
+    let mut cleaned: Vec<String> = Vec::with_capacity(values.len());
+    for value in values {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() && !cleaned.iter().any(|kept| kept == trimmed) {
+            cleaned.push(trimmed.to_owned());
+        }
+    }
+    cleaned
 }
 
 impl Args {
+    /// Normalizes the comma-separated lists read from the environment: see [`clean_list`].
+    /// Call once after parsing, before the values are used.
+    pub fn normalize(&mut self) {
+        self.immich_api_keys = clean_list(&self.immich_api_keys);
+        self.hosts = clean_list(&self.hosts);
+    }
+
     #[must_use]
     pub fn effective_overwrite_policy(&self) -> OverwritePolicy {
         match self.overwrite_policy {

@@ -33,51 +33,17 @@ The image `ghcr.io/upmcplanetracker/immich-analyze` is published for `linux/amd6
 
 ### Rootless Podman with Quadlet (recommended)
 
-1. Create the settings file, readable only by you, since it holds API keys:
+The repository ships a Quadlet that runs the published image: [`podman/immich-analyze.container`](../podman/immich-analyze.container), with a settings template, [`podman/immich-analyze.env.example`](../podman/immich-analyze.env.example).
+
+1. Copy both into place. The settings file holds API keys, so make it readable only by you:
 
    ```bash
    mkdir -p ~/immich-analyze ~/.config/containers/systemd
-   install -m 600 /dev/null ~/immich-analyze/immich-analyze.env
+   cp podman/immich-analyze.container ~/.config/containers/systemd/
+   install -m 600 podman/immich-analyze.env.example ~/immich-analyze/immich-analyze.env
    ```
 
-   `~/immich-analyze/immich-analyze.env` (don't put quotes around values):
-
-   ```ini
-   IMMICH_API_URL=http://immich-server:2283
-   IMMICH_API_KEY=user1_key,user2_key
-   IMMICH_ANALYZE_INTERFACE=ollama
-   IMMICH_ANALYZE_HOSTS=http://ollama:11434
-   IMMICH_ANALYZE_MODE=combined
-   IMMICH_ANALYZE_MAX_CONCURRENT=1
-   TZ=America/New_York
-   ```
-
-2. Create `~/.config/containers/systemd/immich-analyze.container`:
-
-   ```ini
-   [Unit]
-   Description=Immich Analyze
-   Wants=network-online.target
-   After=network-online.target
-
-   [Container]
-   ContainerName=immich-analyze
-   Image=ghcr.io/upmcplanetracker/immich-analyze:latest
-   EnvironmentFile=%h/immich-analyze/immich-analyze.env
-   # Join the network your Immich and AI containers use, for example:
-   # Network=immich.network
-   NoNewPrivileges=true
-   DropCapability=all
-   HealthCmd=curl -fsS http://127.0.0.1:3000/health
-   HealthInterval=30s
-
-   [Service]
-   Restart=always
-   TimeoutStartSec=900
-
-   [Install]
-   WantedBy=default.target
-   ```
+2. Edit `~/immich-analyze/immich-analyze.env` (no quotes around values), and in the `.container` file uncomment `Network=` to join the network your Immich and AI containers use.
 
 3. Start it and follow the log:
 
@@ -87,6 +53,15 @@ The image `ghcr.io/upmcplanetracker/immich-analyze` is published for `linux/amd6
    systemctl --user start immich-analyze.service
    journalctl --user -u immich-analyze.service -f
    ```
+
+What the Quadlet sets up:
+
+- **State volume:** `immich-analyze-state` mounted at `/state`, with `IMMICH_ANALYZE_STATE_DIR=/state`, so a restart resumes instead of starting over (see [Restarts, state and clocks](#restarts-state-and-clocks)).
+- **`Restart=on-failure`:** batch mode exits normally when its pass is done and is not started over. Combined and monitor mode only exit on a stop request or an error. (`Restart=always` would rerun a finished batch pass forever.)
+- **Health check with `HealthOnFailure=kill`:** the endpoint only turns unhealthy when the process has been stuck for `IMMICH_ANALYZE_TIMEOUT` + 60 s, and systemd then restarts it.
+- **Hardening:** read-only root file system (the app only writes to `/state`), no new privileges, all capabilities dropped.
+- **`LogRateLimitIntervalSec=0`:** keeps the journal from dropping the end of a long library pass.
+- **Updates:** uncomment `AutoUpdate=registry` to let `podman auto-update` pull new images, or replace `:latest` with a version tag to pin one.
 
 ### Docker Compose
 
@@ -104,9 +79,15 @@ services:
       - TZ=America/New_York
       - IMMICH_ANALYZE_INTERFACE=ollama   # or llamacpp, openrouter
       - IMMICH_ANALYZE_HOSTS=http://ollama:11434
+      - IMMICH_ANALYZE_STATE_DIR=/state
+    volumes:
+      - immich-analyze-state:/state
+
+volumes:   # add to the file's existing top-level volumes: section
+  immich-analyze-state:
 ```
 
-Then run `docker compose up -d immich-analyze`.
+Then run `docker compose up -d immich-analyze`. For `IMMICH_ANALYZE_MODE=batch`, use `restart: on-failure` instead: `unless-stopped` starts a finished batch pass over again and again.
 
 ### Other ways to run it
 
@@ -115,13 +96,20 @@ Then run `docker compose up -d immich-analyze`.
 
 ### Stopping, health check
 
-`podman stop`, `systemctl --user stop`, `docker stop` and Ctrl+C stop the app right away in every mode. An analysis in progress is abandoned, and since each description is written in a single request, none is left half-written.
+`podman stop`, `systemctl --user stop`, `docker stop` and Ctrl+C stop the app right away in every mode. An analysis in progress is abandoned, and since each description is written in a single request, none is left half-written. What a restart picks up again is described in [Restarts, state and clocks](#restarts-state-and-clocks).
 
-The health endpoint (`:3000/health`) turns unhealthy only after the app has shown no activity for `IMMICH_ANALYZE_TIMEOUT` + 60 seconds. Waiting for a slow model, a retry, or a paused host all count as activity.
+The health endpoint (`:3000/health`) turns unhealthy only after the app has shown no activity for `IMMICH_ANALYZE_TIMEOUT` + 60 seconds. Waiting for a slow model, a retry, or a paused host all count as activity. It measures time with a monotonic clock, so a system clock corrected by NTP does not make a working container look stuck.
 
 ## Settings
 
 All settings are environment variables. Only the first two are required.
+
+Values are checked at startup, and a value that can't be understood stops the container with a message rather than being ignored:
+
+- Switches (`true`/`false` settings) also accept `yes`/`no`, `on`/`off` and `1`/`0`, in any case.
+- Numbers must be whole numbers. `IMMICH_ANALYZE_MAX_CONCURRENT`, `_TIMEOUT`, `_IMMICH_TIMEOUT`, `_API_POLL_INTERVAL` and `_WAIT_RETRY_INTERVAL` must be at least 1.
+- Spaces around values are ignored, and so are empty entries in comma-separated lists (`IMMICH_API_KEY=a, b,`).
+- An `IMMICH_ANALYZE_…` variable the app doesn't know, usually a typo, is reported in the log.
 
 **Immich**
 
@@ -158,7 +146,7 @@ The default prompt is: *Create a detailed description for the image for proper i
 | `IMMICH_ANALYZE_MODE` | `combined`, `batch` or `monitor` | `combined` |
 | `IMMICH_ANALYZE_OVERWRITE_POLICY` | `none`, `missing-ai` or `all`, see [Existing descriptions](#existing-descriptions) | `none` |
 | `IMMICH_ANALYZE_PRESERVE_HUMAN` | With `all`, keep human-written text and replace only the `[AI]` block | `false` |
-| `IMMICH_ANALYZE_DISABLE_AI_WRAPPER` | Store plain text without `[AI]` markers. Later runs can then no longer tell AI text from human text | `false` |
+| `IMMICH_ANALYZE_DISABLE_AI_WRAPPER` | Store plain text without `[AI]` markers. Later runs can then no longer tell AI text from human text, so it can't be combined with `missing-ai` | `false` |
 | `IMMICH_ANALYZE_OVERWRITE_EXISTING` | Older name for `IMMICH_ANALYZE_OVERWRITE_POLICY=all` | `false` |
 
 **Speed, retries and failures**
@@ -175,6 +163,12 @@ The default prompt is: *Create a detailed description for the image for proper i
 | `IMMICH_ANALYZE_BREAKER_MAX_COOLDOWN` | Longest pause or retry wait, in seconds | `600` |
 | `IMMICH_ANALYZE_API_POLL_INTERVAL` | Seconds between checks for new uploads | `10` |
 
+**State**
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `IMMICH_ANALYZE_STATE_DIR` | Directory (a volume) for what must survive a restart, see [Restarts, state and clocks](#restarts-state-and-clocks). Must be writable by the container user (10001); the app stops at startup if it isn't | none (the Quadlet sets `/state`) |
+
 **Logs and health**
 
 | Variable | Meaning | Default |
@@ -183,6 +177,28 @@ The default prompt is: *Create a detailed description for the image for proper i
 | `RUST_LOG` | `error`, `warn`, `info` or `debug` | `info` |
 | `IMMICH_ANALYZE_NO_FINAL_OUTPUT` | Skip the results list and statistics at the end of the library pass | `false` |
 | `IMMICH_ANALYZE_HEALTH_PORT` | Health endpoint port (0 = off) | `3000` |
+
+## Restarts, state and clocks
+
+A container restart (an update, a reboot, a crash) must neither lose work nor redo it. What happens depends on the mode and on `IMMICH_ANALYZE_STATE_DIR`:
+
+| After a restart | Without a state directory | With `IMMICH_ANALYZE_STATE_DIR` |
+|---|---|---|
+| `combined` / `batch`, policy `none` or `missing-ai` | Resumes by itself: finished assets have their description, so they are skipped (one metadata request each) | same |
+| `combined` / `batch`, policy `all` | Starts the pass over the whole library from the beginning (warned at startup) | Skips what this pass already rewrote and continues |
+| `monitor` | Watches from the restart on: uploads made while it was down, and new uploads that were still queued or waiting for a retry, are not picked up (warned at startup) | Resumes from the earliest unfinished point, so those uploads are picked up |
+
+The state directory holds two small files:
+
+- `monitor-watermark`: where the monitor resumes. It is saved about once a minute and replaced atomically, so a crash leaves the previous value, which only means re-checking a little more.
+- `overwrite-all-checkpoint`: the assets rewritten in the current `all` pass, each added (and flushed to disk) right after its description is written. The pass is tied to the settings that decide what gets written (model, prompt, interface, image size, enrichment, wrapper options): change one of them and a new pass starts. Delete the file to start a pass over with the same settings. It is kept after the pass completes, so a restart doesn't redo the library; new uploads are still described.
+
+Other safeguards at the edges:
+
+- **Text typed during an analysis wins.** An analysis takes a minute or more. Right before writing, the app reads the description again: with `none`, an asset that got a description in the meantime is left alone, and with `missing-ai` the caption as it is now is the one kept. (`all` replaces descriptions by design; with `PRESERVE_HUMAN` it also reads the current text right before writing.)
+- **Immich's clock is used for new uploads.** The monitor finds uploads by Immich's `createdAt`, which Immich stamps with its own clock. The app takes Immich's time from the `Date` header of its responses, so a container clock that is off, or corrected by NTP after boot, doesn't hide uploads. A difference of more than 5 seconds is logged once.
+- **Interrupted answers are retried.** An AI answer cut off midway counts as a failure of that host and is retried, like a timeout.
+- **Known limit:** Immich lists the library page by page. If assets are deleted while the listing runs, an asset can slip from one page to the next and be missed until the next library pass.
 
 ## API key permissions
 
@@ -226,6 +242,8 @@ Some providers refuse certain images for good (for example a `PROHIBITED_CONTENT
 ## Prompt enrichment
 
 With `IMMICH_ANALYZE_ENRICH_PROMPT=true`, the prompt also includes what Immich knows about the asset: date taken, place, camera, recognized people with their ages, tags, resolution, file type, and any human-written description. A previous `[AI]` block is never included. This usually gives more specific descriptions.
+
+The date taken is the local time where the photo was taken (Immich's `localDateTime`, e.g. `2024-05-01 13:00 (local time)`), so the model doesn't mistake an afternoon photo for a night shot. Only when Immich has no local time is the UTC time used, and then it is labeled `UTC`.
 
 Assets with many tags could make the prompt too long, so the tag line is limited to `IMMICH_ANALYZE_LIMIT_TAGS` characters (300). Tags that are only a date (`2024-03-15`, `2024/March`) are left out first, and tags are never cut in half. Only the prompt is affected; your tags in Immich are not changed.
 
@@ -279,6 +297,8 @@ With OpenRouter, the defaults are fine.
 - **Model not found at startup:** check the model name against `curl http://ollama:11434/api/tags` (Ollama) or the server's model list.
 - **Slow analysis:** keep the `thumbnail` size. If descriptions miss detail, try `IMMICH_ANALYZE_THUMBNAIL_SIZE=preview` with `IMMICH_ANALYZE_MAX_IMAGE_SIZE=1024`.
 - **Hosts keep getting paused:** see [Failing hosts and shared GPUs](#failing-hosts-and-shared-gpus).
+- **`Cannot use state directory` at startup:** the volume isn't writable by the container user (10001). A new named volume gets the right owner automatically; for a bind mount, run `podman unshare chown 10001:10001 <dir>` (rootless Podman) or `chown 10001:10001 <dir>` (Docker).
+- **`Immich's clock is …s ahead of/behind this container's`:** harmless for new-upload detection, which uses Immich's clock, but log timestamps and Immich's differ. Check NTP on both hosts.
 - **Need more detail:** run with `RUST_LOG=debug`.
 - **The log stops partway and the summary is missing:** the systemd journal (Podman's default under Quadlet, and where `podman logs` and Dozzle read from) drops lines from a service that logs more than about 10,000 lines in 30 seconds. `journalctl --since today | grep -i suppressed` shows whether that happened. Add `LogRateLimitIntervalSec=0` to the `[Service]` section of the `.container` file to switch the limit off for this service.
 

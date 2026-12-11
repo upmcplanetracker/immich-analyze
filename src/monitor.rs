@@ -1,6 +1,6 @@
 use crate::{
     args::ThumbnailSize,
-    asset_processing::{is_skip, outcome_message},
+    asset_processing::{is_skip, outcome_message, skip_if_checkpointed, write_description},
     config::{MonitorConfig, ProcessingContext},
     error::AnalysisError,
     health::mark_activity,
@@ -9,9 +9,8 @@ use crate::{
     progress::{MonitorBurst, next_check_after},
     prompt_enricher::enrich_prompt_if_needed,
     slots::{Lane, Slots},
-    utils::{
-        OverwriteDecision, blocked_marker_text, build_final_description, check_overwrite_policy,
-    },
+    state::{Checkpoint, StateDir},
+    utils::{OverwriteDecision, blocked_marker_text, check_overwrite_policy},
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use log::{debug, error, info, warn};
@@ -44,6 +43,7 @@ pub async fn process_new_asset(
 ) -> Result<(), AnalysisError> {
     let label = ctx.immich_api_provider.asset_label(&asset_id);
 
+    skip_if_checkpointed(ctx, asset_id)?;
     let existing_description =
         match check_overwrite_policy(ctx.immich_api_provider, &asset_id, ctx.overwrite_policy)
             .await?
@@ -85,18 +85,7 @@ pub async fn process_new_asset(
         Err(err) => return Err(err),
     };
 
-    let final_description = build_final_description(
-        &analysis,
-        ctx.immich_api_provider,
-        ctx.keeps_human_text(),
-        existing_description,
-        ctx.disable_ai_wrapper,
-    )
-    .await?;
-
-    ctx.immich_api_provider
-        .update_description(&analysis.asset_id, &final_description)
-        .await?;
+    write_description(ctx, &analysis, existing_description).await?;
 
     if rejected {
         warn!(
@@ -129,6 +118,15 @@ const MAX_LISTING_LAG: TimeDelta = TimeDelta::hours(1);
 /// an asset whose thumbnail job failed is not waited for forever.
 pub const MAX_PENDING_THUMBNAIL_WAIT: TimeDelta = TimeDelta::hours(6);
 
+/// Shortest time between two saves of the resume point (see [`StartState::state_dir`]).
+/// Saving an older point is always safe, it only means re-listing a little more after a
+/// restart, so there is no need to write the file on every poll.
+const WATERMARK_SAVE_INTERVAL: Duration = Duration::from_mins(1);
+
+/// Extra slack on top of two poll intervals when listing: the server-clock estimate has
+/// one-second resolution (see [`ApiProvider::server_now`]).
+const CLOCK_SLACK: TimeDelta = TimeDelta::seconds(2);
+
 /// Where monitoring starts. [`StartState::default`] starts fresh: watch uploads from the
 /// first poll on, with a concurrency limit of its own.
 #[derive(Debug, Default)]
@@ -143,6 +141,13 @@ pub struct StartState {
     /// Concurrency limit shared with the batch pass. `None` creates one with
     /// [`MonitorConfig::max_concurrent`] slots.
     pub slots: Option<Arc<Slots>>,
+    /// Where the resume point is saved, so a restart picks up uploads made while the app was
+    /// down and assets that were queued or waiting for a retry. The point saved is the
+    /// earliest of the last complete poll, the uploads waiting for a thumbnail, and the
+    /// listing cutoff of every asset not finished yet.
+    pub state_dir: Option<Arc<StateDir>>,
+    /// Overwrite-all checkpoint shared with the batch pass.
+    pub checkpoint: Option<Arc<Checkpoint>>,
 }
 
 /// Monitor for new assets by polling the Immich API. Runs until the task is dropped (the
@@ -171,15 +176,20 @@ pub async fn run(
             .slots
             .unwrap_or_else(|| Slots::new(config.max_concurrent)),
         progress: Arc::new(Mutex::new(MonitorBurst::new(config.api_poll_interval))),
+        unfinished: Arc::default(),
+        checkpoint: start.checkpoint,
     };
+    let mut saver = start.state_dir.map(WatermarkSaver::new);
 
     info!("{}", rust_i18n::t!("monitor.api_monitoring_started"));
     info!("{}", rust_i18n::t!("monitor.stop_instructions"));
 
     let mut state = PollState::new(start.known_assets, start.watermark);
-    state.seed_pending(&start.pending, Utc::now());
-    let mut poll_interval =
-        tokio::time::interval(Duration::from_secs(u64::from(config.api_poll_interval)));
+    state.seed_pending(&start.pending, bg_ctx.immich_api_provider.server_now());
+    // `interval` panics on a zero period; the argument parser rejects 0 already.
+    let mut poll_interval = tokio::time::interval(Duration::from_secs(u64::from(
+        config.api_poll_interval.max(1),
+    )));
     poll_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     loop {
@@ -192,12 +202,69 @@ pub async fn run(
         lock(&bg_ctx.progress)
             .set_next_check(next_check_after(tick_wall, config.api_poll_interval));
         handle_api_poll(&mut state, config, &bg_ctx).await;
+        if let Some(watermark_saver) = saver.as_mut() {
+            watermark_saver.maybe_save(resume_point(&state, &lock(&bg_ctx.unfinished)));
+        }
         spawn_due_retries(config, &bg_ctx);
         let heartbeat = lock(&bg_ctx.progress).idle_heartbeat(tick, tick_wall);
         if let Some(line) = heartbeat {
             info!("{line}");
         }
     }
+}
+
+/// Saves the monitor's resume point to the state directory, at most once per
+/// [`WATERMARK_SAVE_INTERVAL`] unless it moved back.
+struct WatermarkSaver {
+    state_dir: Arc<StateDir>,
+    saved: Option<(DateTime<Utc>, Instant)>,
+}
+
+impl WatermarkSaver {
+    const fn new(state_dir: Arc<StateDir>) -> Self {
+        Self {
+            state_dir,
+            saved: None,
+        }
+    }
+
+    fn maybe_save(&mut self, resume: Option<DateTime<Utc>>) {
+        let Some(point) = resume else {
+            return;
+        };
+        let now = Instant::now();
+        let due = self.saved.is_none_or(|(saved, at)| {
+            point < saved || (point > saved && now.duration_since(at) >= WATERMARK_SAVE_INTERVAL)
+        });
+        if !due {
+            return;
+        }
+        match self.state_dir.save_watermark(point) {
+            Ok(()) => self.saved = Some((point, now)),
+            Err(err) => warn!(
+                "Could not save the monitor's resume point in {}: {err}",
+                self.state_dir.path().display()
+            ),
+        }
+    }
+}
+
+/// Where a restarted monitor must resume so nothing unfinished is lost: the earliest of the
+/// last complete poll, every upload still waiting for its thumbnail, and the listing cutoff of
+/// every asset queued or waiting for a retry. `None` before the first poll.
+fn resume_point(
+    state: &PollState,
+    unfinished: &HashMap<Uuid, DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    let last_poll = state.last_poll_time?;
+    Some(
+        state
+            .pending
+            .values()
+            .map(|pending| pending.since)
+            .chain(unfinished.values().copied())
+            .fold(last_poll, DateTime::min),
+    )
 }
 
 /// An upload still waiting for its thumbnail.
@@ -257,14 +324,17 @@ impl PollState {
     }
 
     /// The `createdAfter` cutoff for a poll starting at `poll_started`: the last complete poll
-    /// minus two intervals (uploads finishing just before a poll are not missed), reaching
+    /// minus two intervals and [`CLOCK_SLACK`] (uploads finishing just before a poll are not
+    /// missed), reaching
     /// further back for any upload still waiting for its thumbnail.
     fn listing_cutoff(
         &self,
         poll_started: DateTime<Utc>,
         poll_interval_secs: u32,
     ) -> DateTime<Utc> {
-        let buffer = TimeDelta::seconds(i64::from(poll_interval_secs).saturating_mul(2));
+        let buffer = TimeDelta::seconds(i64::from(poll_interval_secs).saturating_mul(2))
+            .checked_add(&CLOCK_SLACK)
+            .unwrap_or(CLOCK_SLACK);
         let regular = self
             .last_poll_time
             .unwrap_or(poll_started)
@@ -353,6 +423,11 @@ struct BackgroundCtx {
     slots: Arc<Slots>,
     /// Batch-style progress for the current burst of uploads, and the idle status lines.
     progress: Arc<Mutex<MonitorBurst>>,
+    /// Assets queued or waiting for a retry, with the listing cutoff that found them; kept
+    /// until they finish or are given up, see [`resume_point`].
+    unfinished: Arc<Mutex<HashMap<Uuid, DateTime<Utc>>>>,
+    /// Overwrite-all checkpoint, see [`StartState::checkpoint`].
+    checkpoint: Option<Arc<Checkpoint>>,
 }
 
 /// Locks a bookkeeping set; a poisoned lock is recovered because the data stays consistent
@@ -369,7 +444,8 @@ fn retry_delay(poll_interval_secs: u32, failures: u32) -> Duration {
 }
 
 async fn handle_api_poll(state: &mut PollState, config: &MonitorConfig, bg_ctx: &BackgroundCtx) {
-    let poll_started = Utc::now();
+    // Immich stamps `createdAt` with its own clock, so the window is measured on that clock.
+    let poll_started = bg_ctx.immich_api_provider.server_now();
     // The first poll only sets the watermark. Listing the whole library here would duplicate
     // the batch pass in combined mode, and every later poll filters by `createdAfter` anyway,
     // so pre-existing assets can never show up as "new". Later polls look back two intervals,
@@ -407,6 +483,7 @@ async fn handle_api_poll(state: &mut PollState, config: &MonitorConfig, bg_ctx: 
             continue;
         }
         if spawn_processing(config, bg_ctx, asset.id) {
+            lock(&bg_ctx.unfinished).insert(asset.id, cutoff);
             state.known_assets.insert(asset.id);
             queued = queued.saturating_add(1);
             debug!(
@@ -450,6 +527,20 @@ async fn handle_api_poll(state: &mut PollState, config: &MonitorConfig, bg_ctx: 
             listing.failed_keys
         );
     } else {
+        if listing.failed_keys > 0 {
+            error!(
+                "{} API key(s) have failed to list assets for over {} hour(s); moving on. Their uploads since {} are not picked up until the next batch or combined run",
+                listing.failed_keys,
+                MAX_LISTING_LAG.num_hours(),
+                state.last_poll_time.map_or_else(
+                    || "startup".to_owned(),
+                    |last| last
+                        .with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M:%S %:z")
+                        .to_string()
+                )
+            );
+        }
         state.last_poll_time = Some(poll_started);
     }
 }
@@ -533,7 +624,8 @@ async fn process_monitored_asset(
         config.preserve_human,
         config.disable_ai_wrapper,
     )
-    .with_tag_limit(config.tag_limit);
+    .with_tag_limit(config.tag_limit)
+    .with_checkpoint(bg_ctx.checkpoint.as_deref());
 
     process_new_asset(&ctx, asset_id, config.thumbnail_size, &bg_ctx.progress).await
 }
@@ -550,6 +642,8 @@ fn record_outcome(
     let err = match result {
         Ok(()) => {
             retries.remove(&asset_id);
+            drop(retries);
+            lock(&bg_ctx.unfinished).remove(&asset_id);
             return;
         }
         Err(err) => err,
@@ -558,6 +652,7 @@ fn record_outcome(
     if !err.is_retryable() || config.monitor_retry_attempts == 0 {
         retries.remove(&asset_id);
         drop(retries);
+        lock(&bg_ctx.unfinished).remove(&asset_id);
         // The progress line already said `Error processing …`; this keeps failures findable
         // at the error level.
         if !err.is_silent_background_error() {
@@ -578,6 +673,7 @@ fn record_outcome(
     if failures > max {
         retries.remove(&asset_id);
         drop(retries);
+        lock(&bg_ctx.unfinished).remove(&asset_id);
         error!(
             "{}",
             rust_i18n::t!(
@@ -664,6 +760,8 @@ mod tests {
             retries: Arc::default(),
             slots: Slots::new(max_concurrent),
             progress: Arc::new(Mutex::new(MonitorBurst::new(10))),
+            unfinished: Arc::default(),
+            checkpoint: None,
         }
     }
 
@@ -802,11 +900,78 @@ mod tests {
         assert!(state.pending.is_empty(), "no longer listed means deleted");
     }
 
+    /// A restart must resume before anything not finished: the oldest upload waiting for a
+    /// thumbnail and the cutoff of every queued or retrying asset.
+    #[test]
+    fn the_resume_point_is_the_earliest_unfinished_work() {
+        let now = Utc::now();
+        let mut state = PollState::new(HashSet::new(), None);
+        assert_eq!(
+            resume_point(&state, &HashMap::new()),
+            None,
+            "before the first poll"
+        );
+
+        state.last_poll_time = Some(now);
+        assert_eq!(resume_point(&state, &HashMap::new()), Some(now));
+
+        let queued = now - TimeDelta::minutes(5);
+        let unfinished = HashMap::from([(Uuid::from_u128(1), queued)]);
+        assert_eq!(resume_point(&state, &unfinished), Some(queued));
+
+        let waiting = now - TimeDelta::hours(1);
+        state.pending.insert(
+            Uuid::from_u128(2),
+            PendingThumbnail {
+                since: waiting,
+                first_seen: now,
+            },
+        );
+        assert_eq!(resume_point(&state, &unfinished), Some(waiting));
+    }
+
+    #[test]
+    fn the_resume_point_is_saved_throttled_but_never_late_when_it_moves_back() {
+        let dir = std::env::temp_dir().join(format!(
+            "immich-analyze-monitor-{}-saver",
+            std::process::id()
+        ));
+        let _: std::io::Result<()> = std::fs::remove_dir_all(&dir);
+        let state_dir = Arc::new(StateDir::open(&dir).expect("usable"));
+        let mut saver = WatermarkSaver::new(Arc::clone(&state_dir));
+        let now = Utc::now();
+
+        saver.maybe_save(Some(now));
+        assert_eq!(
+            state_dir.load_watermark(),
+            Some(now),
+            "the first point is saved"
+        );
+
+        saver.maybe_save(Some(now + TimeDelta::seconds(10)));
+        assert_eq!(
+            state_dir.load_watermark(),
+            Some(now),
+            "moving forward waits for the save interval"
+        );
+
+        let earlier = now - TimeDelta::minutes(1);
+        saver.maybe_save(Some(earlier));
+        assert_eq!(
+            state_dir.load_watermark(),
+            Some(earlier),
+            "moving back is saved at once"
+        );
+    }
+
     #[test]
     fn listing_cutoff_reaches_back_to_the_oldest_pending_upload() {
         let now = Utc::now();
         let mut state = PollState::new(HashSet::new(), Some(now));
-        assert_eq!(state.listing_cutoff(now, 10), now - TimeDelta::seconds(20));
+        assert_eq!(
+            state.listing_cutoff(now, 10),
+            now - TimeDelta::seconds(20) - CLOCK_SLACK
+        );
 
         let uploaded = now - TimeDelta::hours(2);
         state.pending.insert(

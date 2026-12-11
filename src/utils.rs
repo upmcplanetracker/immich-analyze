@@ -289,7 +289,10 @@ pub fn human_text(description: &str) -> Option<String> {
 /// Validates argument combinations, reporting conflicts to the user.
 ///
 /// # Errors
-/// Returns an error when `--combined` and `--monitor` are requested at the same time.
+/// Returns an error when `--combined` and `--monitor` are requested at the same time, and when
+/// `--disable-ai-wrapper` is combined with `--overwrite-policy missing-ai`: without `[AI]`
+/// markers every asset looks unprocessed, so each run would replace every description,
+/// human-written captions included.
 pub fn validate_args(args: &crate::args::Args) -> Result<(), Box<dyn Error>> {
     if args.combined && args.monitor {
         error!("{}", rust_i18n::t!("error.incompatible_flags"));
@@ -299,7 +302,8 @@ pub fn validate_args(args: &crate::args::Args) -> Result<(), Box<dyn Error>> {
     } else {
         let policy = args.effective_overwrite_policy();
         if args.disable_ai_wrapper && policy == OverwritePolicy::MissingAi {
-            warn!("{}", rust_i18n::t!("warning.disable_ai_wrapper_missing_ai"));
+            error!("{}", rust_i18n::t!("error.disable_ai_wrapper_missing_ai"));
+            return Err("incompatible flags".into());
         }
         if args.preserve_human && policy == OverwritePolicy::None {
             warn!(

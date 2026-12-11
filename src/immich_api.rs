@@ -4,13 +4,19 @@ use crate::{
     utils::{default_headers, format_error_chain},
 };
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use log::{debug, info, warn};
-use reqwest::{Client, RequestBuilder, Response, StatusCode, header::HeaderValue};
+use reqwest::{
+    Client, RequestBuilder, Response, StatusCode,
+    header::{DATE, HeaderValue},
+};
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicI64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use url::Url;
@@ -337,7 +343,18 @@ pub struct ApiProvider {
     /// Immich user behind each key (same order as `clients`), filled by
     /// [`Self::resolve_key_names`]; `None` until resolved or when the lookup failed.
     key_users: Arc<Mutex<Vec<Option<KeyUser>>>>,
+    /// Immich's clock minus ours in milliseconds, from the last response's `Date` header;
+    /// [`NO_CLOCK_READING`] until a response carried one. See [`Self::server_now`].
+    clock_offset_ms: Arc<AtomicI64>,
+    /// Whether a large clock difference has been reported (logged once).
+    clock_skew_reported: Arc<AtomicBool>,
 }
+
+/// [`ApiProvider::clock_offset_ms`] before any `Date` header was seen.
+const NO_CLOCK_READING: i64 = i64::MIN;
+
+/// Clock differences above this are logged once, as they would otherwise hide new uploads.
+const CLOCK_SKEW_WARNING: TimeDelta = TimeDelta::seconds(5);
 
 impl std::fmt::Debug for ApiProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -390,7 +407,9 @@ impl ApiProvider {
             base_url.set_path(&with_slash);
         }
 
-        let clients: Vec<Client> = api_keys
+        // `IMMICH_API_KEY=a, b,` must not turn into a key with a leading space and an empty
+        // key that fails every request.
+        let clients: Vec<Client> = crate::args::clean_list(api_keys)
             .iter()
             .map(|api_key| {
                 let mut headers = default_headers();
@@ -423,7 +442,65 @@ impl ApiProvider {
             routing: Arc::default(),
             key_names,
             key_users,
+            clock_offset_ms: Arc::new(AtomicI64::new(NO_CLOCK_READING)),
+            clock_skew_reported: Arc::default(),
         })
+    }
+
+    /// Records Immich's clock from a response's `Date` header (one-second resolution).
+    ///
+    /// New uploads are found by comparing against Immich's `createdAt`, which Immich stamps
+    /// with its own clock. A watermark taken from this container's clock misses uploads when
+    /// the two clocks disagree (another host, a clock stepped by NTP after boot), so the
+    /// monitor works in Immich's time instead, see [`Self::server_now`].
+    fn observe_server_clock(&self, response: &Response) {
+        let Some(server_time) = response
+            .headers()
+            .get(DATE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| DateTime::parse_from_rfc2822(value.trim()).ok())
+        else {
+            return;
+        };
+        let offset = server_time
+            .with_timezone(&Utc)
+            .signed_duration_since(Utc::now());
+        self.clock_offset_ms
+            .store(offset.num_milliseconds(), Ordering::Relaxed);
+        if offset.abs() > CLOCK_SKEW_WARNING
+            && !self.clock_skew_reported.swap(true, Ordering::Relaxed)
+        {
+            warn!(
+                "Immich's clock is {}s {} this container's; new uploads are detected with Immich's clock",
+                offset.num_seconds().abs(),
+                if offset > TimeDelta::zero() {
+                    "ahead of"
+                } else {
+                    "behind"
+                }
+            );
+        }
+    }
+
+    /// Immich's clock minus this container's, once a response has reported it.
+    #[must_use]
+    pub fn server_clock_offset(&self) -> Option<TimeDelta> {
+        let offset = self.clock_offset_ms.load(Ordering::Relaxed);
+        (offset != NO_CLOCK_READING).then(|| TimeDelta::milliseconds(offset))
+    }
+
+    /// The current time on Immich's clock: this container's clock corrected by the last
+    /// `Date` header Immich sent. Before any response, this container's clock.
+    ///
+    /// The header has one-second resolution and is stamped before the response travels, so
+    /// the estimate errs early by up to about a second, which for a listing cutoff only means
+    /// a little more overlap.
+    #[must_use]
+    pub fn server_now(&self) -> DateTime<Utc> {
+        let now = Utc::now();
+        self.server_clock_offset()
+            .and_then(|offset| now.checked_add_signed(offset))
+            .unwrap_or(now)
     }
 
     /// Log label for `key`: its 1-based number plus the owner's name once known,
@@ -483,7 +560,11 @@ impl ApiProvider {
         };
         for (key, client) in self.clients.iter().enumerate() {
             let number = key.saturating_add(1);
-            let name = match client.get(url.clone()).send().await {
+            let reply = client.get(url.clone()).send().await;
+            if let Ok(response) = &reply {
+                self.observe_server_clock(response);
+            }
+            let name = match reply {
                 Ok(response) if response.status().is_success() => {
                     match response.json::<MyUser>().await {
                         Ok(user) => {
@@ -678,7 +759,11 @@ impl ApiProvider {
             let Some(client) = self.clients.get(key) else {
                 continue;
             };
-            match build(client).send().await {
+            let reply = build(client).send().await;
+            if let Ok(response) = &reply {
+                self.observe_server_clock(response);
+            }
+            match reply {
                 Ok(response) if response.status().is_success() => return Ok((key, response)),
                 Ok(response) => {
                     let status = response.status();
@@ -762,6 +847,9 @@ impl ApiProvider {
 
             for client in &self.clients {
                 let response = client.get(ping_url.clone()).send().await;
+                if let Ok(resp) = &response {
+                    self.observe_server_clock(resp);
+                }
                 match response {
                     Ok(resp) if resp.status().is_success() => {
                         let body = resp.text().await.unwrap_or_default();
@@ -874,7 +962,7 @@ impl ApiProvider {
         let mut last_error = None;
 
         for (key, client) in self.clients.iter().enumerate() {
-            match Self::list_assets_for_key(client, &search_url, since).await {
+            match self.list_assets_for_key(client, &search_url, since).await {
                 Ok(key_listing) => {
                     pending.extend(
                         key_listing
@@ -947,6 +1035,7 @@ impl ApiProvider {
 
     /// Fully paginates `POST /api/search/metadata` for one key.
     async fn list_assets_for_key(
+        &self,
         client: &Client,
         search_url: &Url,
         since: Option<&str>,
@@ -980,6 +1069,7 @@ impl ApiProvider {
                     asset_id: None,
                     error: format_error_chain(&err),
                 })?;
+            self.observe_server_clock(&response);
 
             if !response.status().is_success() {
                 let status = response.status();

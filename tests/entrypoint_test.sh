@@ -63,9 +63,19 @@ expect "all numbers" "--combined --max-concurrent 1 --unavailable-duration 2 --t
     IMMICH_ANALYZE_API_POLL_INTERVAL=5 IMMICH_ANALYZE_MAX_RETRIES=6 IMMICH_ANALYZE_RETRY_DELAY_SECONDS=7 \
     IMMICH_ANALYZE_BREAKER_FAILURE_THRESHOLD=11 IMMICH_ANALYZE_BREAKER_MAX_COOLDOWN=12 \
     IMMICH_ANALYZE_WAIT_TIMEOUT=8 IMMICH_ANALYZE_WAIT_RETRY_INTERVAL=9 IMMICH_ANALYZE_MAX_IMAGE_SIZE=10
-expect "bad number is skipped" "--combined" IMMICH_ANALYZE_TIMEOUT=5m
+expect "numbers and values are trimmed" "--monitor --model-name m --max-concurrent 2" \
+    "IMMICH_ANALYZE_MODE= Monitor " "IMMICH_ANALYZE_MODEL_NAME=m " "IMMICH_ANALYZE_MAX_CONCURRENT= 2"$'\r'
+expect "switches accept any common spelling of true" "--combined --enrich-prompt --preserve-human --no-final-output" \
+    IMMICH_ANALYZE_PRESERVE_HUMAN=TRUE IMMICH_ANALYZE_ENRICH_PROMPT=1 IMMICH_ANALYZE_NO_FINAL_OUTPUT=" yes"
+expect "false-like switches stay off" "--combined" \
+    IMMICH_ANALYZE_PRESERVE_HUMAN=False IMMICH_ANALYZE_ENRICH_PROMPT=0 IMMICH_ANALYZE_WAIT_FOR_IMMICH=yes
+expect "negative switches accept any spelling of false" "--combined --no-wait-for-immich --no-preflight-model-check" \
+    IMMICH_ANALYZE_WAIT_FOR_IMMICH=NO IMMICH_ANALYZE_PREFLIGHT_MODEL_CHECK=off
 
-expect_output "bad number warns" 0 "ignoring IMMICH_ANALYZE_TIMEOUT" IMMICH_API_URL=u IMMICH_API_KEY=k IMMICH_ANALYZE_TIMEOUT=5m
+expect_output "bad number stops the container" 1 "IMMICH_ANALYZE_TIMEOUT must be a non-negative whole number" IMMICH_API_URL=u IMMICH_API_KEY=k IMMICH_ANALYZE_TIMEOUT=5m
+expect_output "bad switch stops the container" 1 "IMMICH_ANALYZE_PRESERVE_HUMAN must be true or false" IMMICH_API_URL=u IMMICH_API_KEY=k IMMICH_ANALYZE_PRESERVE_HUMAN=ture
+expect_output "misspelled setting warns" 0 "unknown setting IMMICH_ANALYZE_PRESERVE_HUMANS" IMMICH_API_URL=u IMMICH_API_KEY=k IMMICH_ANALYZE_PRESERVE_HUMANS=true
+expect_output "state dir is read by the binary, not warned about" 0 "--combined" IMMICH_API_URL=u IMMICH_API_KEY=k IMMICH_ANALYZE_STATE_DIR=/state
 expect_output "missing credentials" 1 "must be set"
 expect_output "unknown mode" 1 "must be one of" IMMICH_API_URL=u IMMICH_API_KEY=k IMMICH_ANALYZE_MODE=nope
 expect_output "outdated access mode" 1 "outdated" IMMICH_ANALYZE_DATA_ACCESS_MODE=database

@@ -13,9 +13,10 @@ use immich_analyze::{
     notify,
     progress::{Indicator, format_duration},
     slots::Slots,
+    state::{Checkpoint, StateDir, needs_checkpoint, pass_fingerprint},
     utils::{default_headers, format_error_chain, init_logger, validate_args},
 };
-use log::{error, info};
+use log::{error, info, warn};
 use tokio::signal::unix::{SignalKind, signal};
 
 use std::{error::Error, num::NonZeroU32, sync::Arc, time::Duration};
@@ -27,7 +28,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // Timestamped logging for everything, including the user-facing messages below.
     init_logger();
 
-    let args = Args::parse();
+    let mut args = Args::parse();
+    args.normalize();
 
     validate_args(&args)?;
 
@@ -60,8 +62,59 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// What survives a restart: the state directory and, for an overwrite-all pass, its
+/// checkpoint. Both `None` without `--state-dir`.
+struct Persistence {
+    state_dir: Option<Arc<StateDir>>,
+    checkpoint: Option<Arc<Checkpoint>>,
+}
+
+/// Opens `--state-dir` (failing fast when it is unusable) and, for policy `all`, the pass
+/// checkpoint. Without a state directory, warns about what a restart would cost.
+fn open_persistence(args: &Args) -> Result<Persistence, Box<dyn Error>> {
+    let Some(dir) = &args.state_dir else {
+        if args.monitor {
+            warn!(
+                "No IMMICH_ANALYZE_STATE_DIR: in monitor mode, uploads made while the app is stopped (and assets still queued when it stops) are not picked up after a restart. Set it, or use combined mode"
+            );
+        }
+        if needs_checkpoint(args) && !args.monitor {
+            warn!(
+                "No IMMICH_ANALYZE_STATE_DIR: with overwrite policy 'all', a restart starts the pass over the whole library from the beginning. Set it to resume instead"
+            );
+        }
+        return Ok(Persistence {
+            state_dir: None,
+            checkpoint: None,
+        });
+    };
+    let state_dir = StateDir::open(dir)
+        .map_err(|err| format!("Cannot use state directory {}: {err}", dir.display()))?;
+    info!("State directory: {}", state_dir.path().display());
+    let checkpoint = if needs_checkpoint(args) {
+        let checkpoint = state_dir
+            .open_checkpoint(&pass_fingerprint(args))
+            .map_err(|err| format!("Cannot open the overwrite-all checkpoint: {err}"))?;
+        if !checkpoint.is_empty() {
+            info!(
+                "Resuming the overwrite-all pass: {} asset(s) already rewritten are skipped. Delete {} to start the pass over",
+                checkpoint.len(),
+                checkpoint.path().display()
+            );
+        }
+        Some(Arc::new(checkpoint))
+    } else {
+        None
+    };
+    Ok(Persistence {
+        state_dir: Some(Arc::new(state_dir)),
+        checkpoint,
+    })
+}
+
 /// Connects to Immich and the AI hosts, then runs the selected mode.
 async fn run(args: &Args) -> Result<(), Box<dyn Error>> {
+    let persistence = open_persistence(args)?;
     let immich_api_provider = {
         let api_url = args
             .immich_api_url
@@ -144,19 +197,42 @@ async fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     }
 
     if args.combined {
-        run_combined_mode(args, immich_api_provider, host_manager).await
+        run_combined_mode(args, immich_api_provider, host_manager, persistence).await
     } else if args.monitor {
-        run_monitor_mode(
-            args,
-            immich_api_provider,
-            host_manager,
-            StartState::default(),
-        )
-        .await;
+        // Resume where the last run left off. A point ahead of Immich's clock (its clock was
+        // set back) would skip uploads, so it is capped at Immich's "now".
+        let watermark = persistence
+            .state_dir
+            .as_ref()
+            .and_then(|state| state.load_watermark())
+            .map(|saved| saved.min(immich_api_provider.server_now()));
+        if let Some(resume) = watermark {
+            info!(
+                "Resuming the monitor from {}: uploads since then are checked again",
+                resume
+                    .with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M:%S %:z")
+            );
+        }
+        let start = StartState {
+            watermark,
+            state_dir: persistence.state_dir,
+            checkpoint: persistence.checkpoint,
+            ..StartState::default()
+        };
+        run_monitor_mode(args, immich_api_provider, host_manager, start).await;
         Ok(())
     } else {
         let assets = immich_api_provider.get_assets().await?;
-        run_batch_mode(args, &immich_api_provider, host_manager, assets, None).await;
+        run_batch_mode(
+            args,
+            &immich_api_provider,
+            host_manager,
+            assets,
+            None,
+            persistence.checkpoint,
+        )
+        .await;
         Ok(())
     }
 }
@@ -171,16 +247,23 @@ async fn run_combined_mode(
     args: &Args,
     immich_api_provider: Arc<ApiProvider>,
     host_manager: Arc<HostManager>,
+    persistence: Persistence,
 ) -> Result<(), Box<dyn Error>> {
     info!("{}", rust_i18n::t!("main.combined_mode_activated"));
-    let started = chrono::Utc::now();
+    // On Immich's clock, which stamps the `createdAt` the monitor compares against. The batch
+    // listing below covers everything before this point, so a saved resume point is not
+    // needed here (combined mode still saves one, for a later switch to monitor mode).
+    let started = immich_api_provider.server_now();
     let listing = immich_api_provider.list_assets(None).await?;
     let slots = Slots::new(args.max_concurrent);
+    let checkpoint = persistence.checkpoint;
     let start = StartState {
         known_assets: listing.assets.iter().map(|asset| asset.id).collect(),
         watermark: Some(started),
         pending: listing.pending,
         slots: Some(Arc::clone(&slots)),
+        state_dir: persistence.state_dir,
+        checkpoint: checkpoint.clone(),
     };
 
     let batch_handle = {
@@ -196,6 +279,7 @@ async fn run_combined_mode(
                 host_manager_clone,
                 assets,
                 Some(slots),
+                checkpoint,
             )
             .await;
             info!("{}", rust_i18n::t!("main.batch_mode_completed"));
@@ -259,6 +343,7 @@ async fn run_batch_mode(
     host_manager: Arc<HostManager>,
     assets: Vec<AssetRef>,
     slots: Option<Arc<Slots>>,
+    checkpoint: Option<Arc<Checkpoint>>,
 ) {
     info!(
         "{}",
@@ -294,6 +379,7 @@ async fn run_batch_mode(
         progress,
         host_manager,
         slots,
+        checkpoint,
     )
     .await;
 

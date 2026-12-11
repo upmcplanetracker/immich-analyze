@@ -456,3 +456,83 @@ async fn acquiring_a_paused_host_returns_when_the_cooldown_ends() {
 
     assert!(lease.is_probe());
 }
+
+/// Reads one HTTP request (headers and `Content-Length` body) from `stream`.
+async fn read_request(stream: &mut tokio::net::TcpStream) {
+    use tokio::io::AsyncReadExt as _;
+    let mut data = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let read = stream.read(&mut chunk).await.expect("request is readable");
+        assert!(read > 0, "client closed before sending a full request");
+        data.extend_from_slice(chunk.get(..read).expect("read stays within the buffer"));
+        let text = String::from_utf8_lossy(&data);
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            if body.len() >= length {
+                return;
+            }
+        }
+    }
+}
+
+/// An answer cut off mid-body is a transport failure: retried (here on the next round), not
+/// reported as a permanent processing error that would drop the asset.
+#[tokio::test]
+async fn a_response_body_cut_off_midway_is_retried() {
+    use tokio::io::AsyncWriteExt as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a local port is free");
+    let address = listener.local_addr().expect("listener has an address");
+    let server = tokio::spawn(async move {
+        let body = br#"{"message":{"content":"a cat"}}"#;
+        for truncated in [true, false] {
+            let (mut stream, _) = listener.accept().await.expect("client connects");
+            read_request(&mut stream).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream
+                .write_all(head.as_bytes())
+                .await
+                .expect("headers are written");
+            let sent = if truncated {
+                body.get(..10).expect("body is longer than 10 bytes")
+            } else {
+                body.as_slice()
+            };
+            stream.write_all(sent).await.expect("body is written");
+            stream.shutdown().await.expect("connection closes");
+        }
+    });
+    let host_manager = HostManager::new(
+        vec![format!("http://{address}")],
+        Interface::Ollama,
+        reqwest::Client::new(),
+        "test-model".to_owned(),
+        5,
+        NonZeroU32::new(2),
+        Duration::from_millis(1),
+        Duration::ZERO,
+        None,
+        0,
+    );
+
+    let result = host_manager
+        .analyze_image(png(), "describe", Uuid::from_u128(7))
+        .await
+        .expect("the second round gets the full answer");
+
+    assert_eq!(result.description, "a cat");
+    server.await.expect("both connections were served");
+}

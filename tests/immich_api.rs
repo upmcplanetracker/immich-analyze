@@ -214,3 +214,62 @@ async fn base_url_path_prefix_is_kept() {
             .await;
     }
 }
+
+/// `IMMICH_API_KEY=a, b,` must not yield a key with a leading space plus an empty key.
+#[test]
+fn blank_api_keys_are_dropped() {
+    assert!(matches!(
+        ApiProvider::new(
+            "https://immich.example.com",
+            &[" ".to_owned(), String::new()]
+        ),
+        Err(AnalysisError::InvalidConfig { .. })
+    ));
+    let provider = ApiProvider::new(
+        "https://immich.example.com",
+        &["a".to_owned(), " b".to_owned(), String::new()],
+    )
+    .expect("two usable keys");
+    assert_eq!(provider.key_label(1), "2");
+    assert!(
+        format!("{provider:?}").contains("2 clients"),
+        "the blank key is dropped"
+    );
+}
+
+/// New uploads are found by comparing with Immich's `createdAt`, so the monitor needs Immich's
+/// clock: it is taken from the `Date` header, even when this container's clock is off.
+#[tokio::test]
+async fn the_server_clock_is_read_from_the_date_header() {
+    use chrono::{TimeDelta, Utc};
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    let server = MockServer::start().await;
+    let ahead = Utc::now() + TimeDelta::hours(1);
+    Mock::given(method("GET"))
+        .and(path("/api/server/ping"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Date", ahead.to_rfc2822().replace("+0000", "GMT"))
+                .set_body_json(serde_json::json!({ "res": "pong" })),
+        )
+        .mount(&server)
+        .await;
+    let provider = ApiProvider::new(&server.uri(), &["key".to_owned()]).expect("valid provider");
+    assert_eq!(provider.server_clock_offset(), None);
+
+    provider.wait_until_ready(5, 1).await.expect("ping answers");
+
+    let offset = provider
+        .server_clock_offset()
+        .expect("the Date header was read");
+    assert!(
+        (offset - TimeDelta::hours(1)).abs() < TimeDelta::seconds(3),
+        "offset {offset} should be about one hour"
+    );
+    let estimate = provider.server_now();
+    assert!((estimate - ahead).abs() < TimeDelta::seconds(3));
+}

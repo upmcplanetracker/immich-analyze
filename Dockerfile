@@ -49,6 +49,11 @@ RUN apk add --no-cache \
 RUN addgroup -S -g 10001 appuser && \
     adduser -S -D -H -u 10001 -G appuser appuser
 
+# Mount point for IMMICH_ANALYZE_STATE_DIR (resume point and overwrite-all checkpoint).
+# Owned by the runtime user, so a new named volume mounted here starts out writable:
+# Docker and Podman copy the ownership of the image's directory into it.
+RUN mkdir -p /state && chown 10001:10001 /state
+
 # Owned by root and not writable by the runtime user.
 COPY --from=builder --chmod=0755 /app/target/release/immich-analyze /usr/local/bin/
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/

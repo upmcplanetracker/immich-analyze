@@ -1,7 +1,7 @@
 use log::{error, info, warn};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 
@@ -16,11 +16,14 @@ const HEARTBEAT: Duration = Duration::from_secs(30);
 
 static LAST_ACTIVITY: OnceLock<AtomicU64> = OnceLock::new();
 
+/// Fixed reference point for [`timestamp_secs`].
+static CLOCK_START: OnceLock<Instant> = OnceLock::new();
+
+/// Seconds on a monotonic clock. The wall clock must not be used here: an NTP step forward
+/// (common shortly after boot) would make an active process look hung, so a health check with
+/// `HealthOnFailure=kill` would restart it in the middle of its work.
 fn timestamp_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    CLOCK_START.get_or_init(Instant::now).elapsed().as_secs()
 }
 
 fn get_tracker() -> &'static AtomicU64 {

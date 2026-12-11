@@ -1,0 +1,69 @@
+# Rootless Podman Quadlet for immich-analyze.
+#
+# Runs the image the Docker workflow (.github/workflows/docker.yml) publishes:
+# ghcr.io/upmcplanetracker/immich-analyze, tags :latest, :<version> and :v<version>,
+# for linux/amd64 and linux/arm64. Pin a version tag instead of :latest if you prefer.
+#
+# Install:
+#   mkdir -p ~/.config/containers/systemd ~/immich-analyze
+#   cp podman/immich-analyze.container ~/.config/containers/systemd/
+#   install -m 600 podman/immich-analyze.env.example ~/immich-analyze/immich-analyze.env
+#   # edit ~/immich-analyze/immich-analyze.env, then:
+#   loginctl enable-linger "$USER"
+#   systemctl --user daemon-reload
+#   systemctl --user start immich-analyze.service
+#   journalctl --user -u immich-analyze.service -f
+
+[Unit]
+Description=Immich Analyze (AI descriptions for Immich)
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+ContainerName=immich-analyze
+Image=ghcr.io/upmcplanetracker/immich-analyze:latest
+# Uncomment to let `podman auto-update` pull new :latest images (restarts are safe with
+# the state volume below).
+#AutoUpdate=registry
+
+# API keys live here; keep the file mode 600.
+EnvironmentFile=%h/immich-analyze/immich-analyze.env
+
+# State that must survive restarts: the monitor's resume point and the progress of an
+# overwrite-policy "all" pass. The named volume is created on first start, owned by the
+# image's runtime user (10001).
+Volume=immich-analyze-state:/state
+Environment=IMMICH_ANALYZE_STATE_DIR=/state
+
+# Join the network your Immich and AI containers use, for example:
+#Network=immich.network
+
+# Hardening: the app only writes to /state.
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=all
+
+# The image's health check, spelled out so it applies whatever format the image has.
+# Change the port here if you set IMMICH_ANALYZE_HEALTH_PORT. The endpoint only turns
+# unhealthy after IMMICH_ANALYZE_TIMEOUT + 60 s without any activity (a hung process), so
+# killing it then lets systemd restart it.
+HealthCmd=curl -fsS http://127.0.0.1:3000/health
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=3
+HealthStartPeriod=60s
+HealthOnFailure=kill
+
+[Service]
+# on-failure, not always: batch mode exits 0 when its pass is done and must not be started
+# over; combined and monitor mode only exit on a stop request or an error.
+Restart=on-failure
+RestartSec=30
+# Time for the first image pull.
+TimeoutStartSec=900
+# A library pass can log faster than the journal's default rate limit; without this the
+# end of the log (statistics included) is dropped.
+LogRateLimitIntervalSec=0
+
+[Install]
+WantedBy=default.target

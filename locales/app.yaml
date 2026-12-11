@@ -153,8 +153,8 @@ error.batch_mode_failed:
   en: " Batch mode failed: %{error}"
 error.no_hosts_configured:
   en: " No AI service hosts are configured"
-warning.disable_ai_wrapper_missing_ai:
-  en: " --disable-ai-wrapper with --overwrite-policy missing-ai re-analyzes every asset on every run (no [AI] tag to detect) and replaces each description, human-written text included"
+error.disable_ai_wrapper_missing_ai:
+  en: " --disable-ai-wrapper cannot be used with --overwrite-policy missing-ai: without the [AI] tag every asset looks undescribed, so each run would replace every description, human-written text included. Remove one of the two settings"
 warning.preserve_human_with_policy_none:
   en: "--preserve-human has no effect with overwrite policy 'none': only assets without any description are analyzed. Use --overwrite-policy all to refresh AI blocks while keeping human text"
 error.all_hosts_unavailable:

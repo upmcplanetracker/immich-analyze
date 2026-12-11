@@ -427,7 +427,7 @@ impl HostManager {
     /// Returns [`AnalysisError::ProviderRejected`] when
     /// the provider permanently refuses the image,
     /// [`AnalysisError::ProcessingError`] when the image
-    /// cannot be encoded or the response body cannot be read,
+    /// cannot be encoded,
     /// [`AnalysisError::AllHostsUnavailable`] when no host
     /// can be selected, and the last non-retryable error otherwise.
     pub async fn analyze_image(
@@ -537,13 +537,26 @@ impl HostManager {
                         );
 
                         if response.status().is_success() {
-                            let response_text = response.text().await.map_err(|err| {
-                                error!("Failed to read response body: {err}");
-                                AnalysisError::ProcessingError {
-                                    asset_id,
-                                    error: format_error_chain(&err),
+                            // A body cut off mid-transfer (connection reset, the request
+                            // timeout firing while the answer streams in) is a transport
+                            // failure like any other: retryable, and it counts against the
+                            // host. Reporting it as a processing error would drop the asset.
+                            let response_text = match response.text().await {
+                                Ok(text) => text,
+                                Err(err) => {
+                                    error!(
+                                        "Failed to read {:?} response body for {asset_id}: {err}",
+                                        self.interface
+                                    );
+                                    lease.fail(Failure::Fault);
+                                    mark_activity();
+                                    last_error = Some(AnalysisError::HttpClientError {
+                                        asset_id: Some(asset_id),
+                                        error: format_error_chain(&err),
+                                    });
+                                    continue;
                                 }
-                            })?;
+                            };
 
                             debug!("Response body length: {} chars", response_text.len());
 
