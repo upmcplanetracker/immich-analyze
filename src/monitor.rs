@@ -580,7 +580,9 @@ fn spawn_processing(config: &MonitorConfig, bg_ctx: &BackgroundCtx, asset_id: Uu
     if !lock(&bg_ctx.processing_assets).insert(asset_id) {
         return false;
     }
-    lock(&bg_ctx.progress).add(1);
+
+    let owner = bg_ctx.immich_api_provider.asset_owner_label(&asset_id);
+    lock(&bg_ctx.progress).add_for(owner.as_deref(), 1);
 
     let task_ctx = bg_ctx.clone();
     let task_config = config.clone();
@@ -595,14 +597,21 @@ fn spawn_processing(config: &MonitorConfig, bg_ctx: &BackgroundCtx, asset_id: Uu
             result.as_ref().err(),
             started.elapsed(),
         );
-        let caught_up = lock(&task_ctx.progress).finish_one(
+        let category = match &result {
+            Ok(()) => "success",
+            Err(AnalysisError::PermanentlyRejected { .. }) => "blocked",
+            Err(err) if is_skip(err) => "skipped",
+            Err(_) => "failed",
+        };
+        let caught_up = lock(&task_ctx.progress).finish_one_for(
+            owner.as_deref(),
+            category,
             &message,
-            result.as_ref().err().is_some_and(is_skip),
             std::time::Instant::now(),
             chrono::Local::now(),
         );
         record_outcome(&task_config, &task_ctx, asset_id, result);
-        if let Some(line) = caught_up {
+        for line in caught_up.into_iter().flatten() {
             info!("{line}");
         }
     });

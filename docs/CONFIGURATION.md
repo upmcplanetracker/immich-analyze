@@ -219,7 +219,7 @@ Immich only lets the owner of an asset change its description. To describe every
 - Each asset is read and written with its owner's key. Assets shared with several users (partner sharing) are only processed once.
 - If one key fails, for example because it expired or lacks a permission, the others keep working. At startup, the log shows how many assets each key found (`Immich key #2: 1038 assets listed`). If a key shows `0 assets`, check its permissions.
 - Assets whose owner has no key here can't be written, so they show up as failures.
-- With `user.read`, log lines name the owner (`Finished processing: [Melissa] 82e3…`), and the statistics at the end show totals for each user.
+- With `user.read`, log lines name the owner (`Finished processing: [Melissa] 82e3…`), and the statistics at the end show totals for each user. The monitor's progress line and the end of each batch of new uploads show them per user too.
 
 ## Existing descriptions
 
@@ -272,10 +272,14 @@ New uploads are counted the same way, per batch of uploads, and the monitor says
 
 ```
 INFO  Monitor: detected 3 new asset(s) (3 in this run)
-INFO  Monitor [ 67%] 2/3 (40s, ETA: 40s)
-INFO      Finished processing: [Eric] 0b9e1f2c-… (took 40s)
+INFO  Monitor [ 67%] 2/3 (40s, ETA: 40s) - Eric Rickin 1/2, Melissa Marks 1/1
+INFO      Finished processing: [Eric Rickin] 0b9e1f2c-… (took 40s)
+INFO  Monitor: Eric Rickin: 2 successful, 0 failed, 0 skipped, 0 blocked (2 total)
+INFO  Monitor: Melissa Marks: 1 successful, 0 failed, 0 skipped, 0 blocked (1 total)
 INFO  Monitor: all caught up, waiting for new uploads (checking every 10s, next check at 16:47:01; next log update at 17:47:01)
 ```
+
+With several API keys, the progress line also shows how many of each user's uploads are done (`Eric Rickin 1/2`), and when the batch ends the monitor prints one summary line per user. With a single key these are left out.
 
 While idle, the monitor logs a "still watching" line about once an hour, at the first check after the hour is up. Each of these lines says when the next one is due ("next log update at …"), so a quiet log in between means nothing new was uploaded, not that the container is stuck. At the end of a library pass, the app lists the failed and blocked assets (the first 100 of each), counts the described and skipped ones, and prints the statistics. The descriptions themselves are in Immich, and `RUST_LOG=debug` lists everything that was left out. Bursts of more than 50 new uploads show skips in the progress line only, like the library pass. `RUST_LOG=debug` adds request details. API keys are never logged.
 

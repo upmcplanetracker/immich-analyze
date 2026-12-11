@@ -1,3 +1,4 @@
+use crate::asset_processing::RunCounts;
 use chrono::{DateTime, Local, TimeDelta};
 use log::{debug, info};
 use std::{
@@ -102,6 +103,9 @@ pub struct Indicator {
     pub label: String,
     /// When the status line was last logged, for [`Self::inc_quiet`].
     pub last_display: Option<Instant>,
+    /// Text appended to the status line after a dash (monitor mode: the count per user, e.g.
+    /// `Eric 1/3, Melissa 0/2`), empty for none.
+    pub detail: String,
 }
 
 impl Indicator {
@@ -116,6 +120,7 @@ impl Indicator {
             rate: RateWindow::default(),
             label: String::new(),
             last_display: None,
+            detail: String::new(),
         }
     }
 
@@ -181,9 +186,14 @@ impl Indicator {
         } else {
             format!("{} ", self.label)
         };
+        let detail = if self.detail.is_empty() {
+            String::new()
+        } else {
+            format!(" - {}", self.detail)
+        };
         if progress >= 100 {
             return format!(
-                "{prefix}[{progress:3}%] {}/{} ({elapsed})",
+                "{prefix}[{progress:3}%] {}/{} ({elapsed}){detail}",
                 self.total, self.total
             );
         }
@@ -192,7 +202,7 @@ impl Indicator {
             .eta(self.total.saturating_sub(self.current), now)
             .map_or_else(|| "…".to_owned(), format_duration);
         format!(
-            "{prefix}[{progress:3}%] {}/{} ({elapsed}, ETA: {eta})",
+            "{prefix}[{progress:3}%] {}/{} ({elapsed}, ETA: {eta}){detail}",
             self.current, self.total
         )
     }
@@ -225,6 +235,10 @@ impl Indicator {
 pub struct MonitorBurst {
     /// The burst being counted, `None` while idle.
     burst: Option<Indicator>,
+    /// Per Immich user in the current burst, in the order they first had an upload: the
+    /// number queued, how many finished, and how each ended. Empty with a single API key,
+    /// where the burst line already says everything.
+    owners: Vec<(String, OwnerProgress)>,
     /// Seconds between Immich polls, for the waiting line.
     poll_interval_secs: u32,
     /// When the monitor polls Immich next, if known.
@@ -246,6 +260,7 @@ impl MonitorBurst {
     pub const fn new(poll_interval_secs: u32) -> Self {
         Self {
             burst: None,
+            owners: Vec::new(),
             poll_interval_secs,
             next_check: None,
             idle_since: None,
@@ -256,20 +271,62 @@ impl MonitorBurst {
 
     /// Adds `count` queued assets to the current burst, starting one if idle.
     pub fn add(&mut self, count: u64) {
+        self.add_for(None, count);
+    }
+
+    /// Like [`Self::add`], for assets owned by Immich user `owner` (`None` with a single API
+    /// key). The status line then also shows each user's own count.
+    pub fn add_for(&mut self, owner: Option<&str>, count: u64) {
         if count == 0 {
             return;
         }
+        if self.burst.is_none() {
+            self.owners.clear();
+        }
+        if let Some(name) = owner {
+            let entry = self.owner_mut(name);
+            entry.queued = entry.queued.saturating_add(count);
+        }
+        let detail = self.owner_detail();
         if let Some(burst) = &mut self.burst {
             burst.add_total(count);
+            burst.detail = detail;
         } else {
-            self.burst = Some(
-                Indicator::new(count, &rust_i18n::t!("monitor.burst_complete"))
-                    .with_label(Self::LABEL),
-            );
+            let mut burst = Indicator::new(count, &rust_i18n::t!("monitor.burst_complete"))
+                .with_label(Self::LABEL);
+            burst.detail = detail;
+            self.burst = Some(burst);
             self.idle_since = None;
             self.last_idle_line = None;
             self.next_log_update = None;
         }
+    }
+
+    /// The entry for `owner`, added on first use.
+    fn owner_mut(&mut self, owner: &str) -> &mut OwnerProgress {
+        let index = self
+            .owners
+            .iter()
+            .position(|(name, _)| name == owner)
+            .unwrap_or_else(|| {
+                self.owners
+                    .push((owner.to_owned(), OwnerProgress::default()));
+                self.owners.len().saturating_sub(1)
+            });
+        &mut self
+            .owners
+            .get_mut(index)
+            .expect("index of an entry that exists")
+            .1
+    }
+
+    /// `Eric 1/3, Melissa 0/2`: finished and queued per user, empty with one API key.
+    fn owner_detail(&self) -> String {
+        self.owners
+            .iter()
+            .map(|(name, owner)| format!("{name} {}/{}", owner.counts.total(), owner.queued))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// The current burst, `None` while idle.
@@ -303,7 +360,33 @@ impl MonitorBurst {
         now: Instant,
         wall: DateTime<Local>,
     ) -> Option<String> {
+        let category = if skipped { "skipped" } else { "success" };
+        self.finish_one_for(None, category, message, now, wall)
+            .and_then(|mut lines| lines.pop())
+    }
+
+    /// Like [`Self::finish_one`], for an asset of Immich user `owner` that ended in
+    /// `category` (`success`, `failed`, `skipped` or `blocked`, as in the batch statistics;
+    /// `skipped` and `blocked` assets count as skips for the throttling).
+    ///
+    /// Returns the lines to log when this was the last asset of the burst: one summary line
+    /// per user (nothing with a single API key), then the waiting line.
+    pub fn finish_one_for(
+        &mut self,
+        owner: Option<&str>,
+        category: &str,
+        message: &str,
+        now: Instant,
+        wall: DateTime<Local>,
+    ) -> Option<Vec<String>> {
+        self.burst.as_ref()?;
+        if let Some(name) = owner {
+            self.owner_mut(name).counts.record(category);
+        }
+        let detail = self.owner_detail();
+        let skipped = matches!(category, "skipped" | "blocked");
         let burst = self.burst.as_mut()?;
+        burst.detail = detail;
         if skipped && burst.total > MONITOR_LIST_EVERY_ASSET_UP_TO {
             burst.inc_quiet(message, now);
         } else {
@@ -315,7 +398,29 @@ impl MonitorBurst {
         self.burst = None;
         self.idle_since = Some(now);
         self.idle_line_logged(now, wall);
-        Some(self.waiting_line())
+        let mut lines = self.owner_summary();
+        lines.push(self.waiting_line());
+        Some(lines)
+    }
+
+    /// One line per user for the burst that just ended, e.g.
+    /// `Monitor: Eric Rickin: 2 successful, 0 failed, 1 skipped, 0 blocked (3 total)`.
+    fn owner_summary(&self) -> Vec<String> {
+        self.owners
+            .iter()
+            .map(|(name, owner)| {
+                let counts = &owner.counts;
+                format!(
+                    "{}: {name}: {} successful, {} failed, {} skipped, {} blocked ({} total)",
+                    Self::LABEL,
+                    counts.successful,
+                    counts.failed,
+                    counts.skipped,
+                    counts.blocked,
+                    counts.total()
+                )
+            })
+            .collect()
     }
 
     /// Records that an idle line goes out at `now` / `wall`, and when the next one is due.
@@ -375,6 +480,15 @@ impl MonitorBurst {
             .unwrap_or_default();
         format!("checking every {every}{next_check}{next_log_update}")
     }
+}
+
+/// One Immich user's share of a monitor burst.
+#[derive(Debug, Default)]
+struct OwnerProgress {
+    /// Assets of this user queued in the burst (retries count again, as in the burst total).
+    queued: u64,
+    /// How the finished ones ended.
+    counts: RunCounts,
 }
 
 /// When the next idle line is logged, for one logged at `wall`.
