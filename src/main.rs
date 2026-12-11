@@ -364,7 +364,10 @@ async fn run_batch_mode(
         "{}",
         rust_i18n::t!("main.timeout", seconds = args.timeout.to_string())
     );
-    log_overwrite_policy(args);
+    // In combined mode (`slots` is shared with the monitor) the monitor already logged it.
+    if slots.is_none() {
+        log_overwrite_policy(args);
+    }
 
     let started = std::time::Instant::now();
     let progress = Arc::new(tokio::sync::Mutex::new(Indicator::new(
