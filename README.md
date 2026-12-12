@@ -49,3 +49,7 @@ Everything else is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 ## License
 
 [GPL-3.0-or-later](LICENSE), the same license as the original project.
+
+## Hobby project
+
+I'm a hobbyist. This isn't meant for sale, and I never intend to make money from this fork.
