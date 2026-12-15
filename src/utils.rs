@@ -329,6 +329,7 @@ pub fn init_logger() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .target(env_logger::Target::Stdout)
         .format(|buf, record| {
+            crate::heartbeat::record_write();
             let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f %:z");
             let style = buf.default_level_style(record.level());
             let level = record.level();

@@ -19,6 +19,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
+use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior};
 use uuid::Uuid;
 
@@ -180,6 +181,12 @@ pub async fn run(
         checkpoint: start.checkpoint,
     };
     let mut saver = start.state_dir.map(WatermarkSaver::new);
+    let progress = Arc::clone(&bg_ctx.progress);
+    // Dropped with this future, which stops the heartbeat together with the monitor.
+    let mut heartbeat = JoinSet::new();
+    heartbeat.spawn(crate::heartbeat::run(move || {
+        lock(&progress).heartbeat_line(std::time::Instant::now(), chrono::Local::now())
+    }));
 
     info!("{}", rust_i18n::t!("monitor.api_monitoring_started"));
     info!("{}", rust_i18n::t!("monitor.stop_instructions"));
@@ -193,10 +200,7 @@ pub async fn run(
     poll_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     loop {
-        // The idle heartbeat is timed from when each poll was scheduled, not from when it
-        // finished: a poll that ran a little faster than the one an hour earlier would
-        // otherwise push the hourly line one whole poll interval late.
-        let tick = poll_interval.tick().await.into_std();
+        poll_interval.tick().await;
         let tick_wall = chrono::Local::now();
         mark_activity();
         lock(&bg_ctx.progress)
@@ -206,10 +210,6 @@ pub async fn run(
             watermark_saver.maybe_save(resume_point(&state, &lock(&bg_ctx.unfinished)));
         }
         spawn_due_retries(config, &bg_ctx);
-        let heartbeat = lock(&bg_ctx.progress).idle_heartbeat(tick, tick_wall);
-        if let Some(line) = heartbeat {
-            info!("{line}");
-        }
     }
 }
 
