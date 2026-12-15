@@ -1,4 +1,4 @@
-use crate::asset_processing::RunCounts;
+use crate::{asset_processing::RunCounts, heartbeat::HEARTBEAT_AFTER};
 use chrono::{DateTime, Local, TimeDelta};
 use log::{debug, info};
 use std::{
@@ -21,9 +21,6 @@ pub const SKIP_PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 /// In larger bursts (a phone re-uploading thousands of photos that are already described),
 /// skips are throttled like in the batch pass ([`Indicator::inc_quiet`]).
 pub const MONITOR_LIST_EVERY_ASSET_UP_TO: u64 = 50;
-
-/// How long the monitor stays silent while idle before logging that it is still watching.
-pub const IDLE_HEARTBEAT_INTERVAL: Duration = Duration::from_hours(1);
 
 /// Recent completion times, for an ETA that follows the current pace.
 ///
@@ -229,8 +226,8 @@ impl Indicator {
 /// A burst starts when the monitor queues assets while idle and ends when the last of them
 /// finishes. Uploads (and retries) that arrive during a burst raise its total, so the line reads
 /// `Monitor [ 40%] 2/5 (1m 20s, ETA: 2m 00s)` like the batch pass. Once the burst ends, the
-/// monitor says it is waiting and when it checks next, and while idle it repeats that every
-/// [`IDLE_HEARTBEAT_INTERVAL`] so a quiet container does not look stuck.
+/// monitor says it is waiting and when it checks next. After [`HEARTBEAT_AFTER`] without a log
+/// line, [`Self::heartbeat_line`] says what it is doing.
 #[derive(Debug)]
 pub struct MonitorBurst {
     /// The burst being counted, `None` while idle.
@@ -243,13 +240,8 @@ pub struct MonitorBurst {
     poll_interval_secs: u32,
     /// When the monitor polls Immich next, if known.
     next_check: Option<DateTime<Local>>,
-    /// When the last burst ended (or idling started), for the heartbeat.
-    idle_since: Option<Instant>,
-    /// When the last idle line was logged.
-    last_idle_line: Option<Instant>,
-    /// When the next idle line is due (the first poll an hour after the last one), shown in
-    /// the idle lines so a quiet log between them does not look stuck.
-    next_log_update: Option<DateTime<Local>>,
+    /// When the last burst ended (or the monitor started), for the heartbeat.
+    idle_since: Instant,
 }
 
 impl MonitorBurst {
@@ -257,15 +249,13 @@ impl MonitorBurst {
     pub const LABEL: &str = "Monitor";
 
     #[must_use]
-    pub const fn new(poll_interval_secs: u32) -> Self {
+    pub fn new(poll_interval_secs: u32) -> Self {
         Self {
             burst: None,
             owners: Vec::new(),
             poll_interval_secs,
             next_check: None,
-            idle_since: None,
-            last_idle_line: None,
-            next_log_update: None,
+            idle_since: Instant::now(),
         }
     }
 
@@ -296,9 +286,6 @@ impl MonitorBurst {
                 .with_label(Self::LABEL);
             burst.detail = detail;
             self.burst = Some(burst);
-            self.idle_since = None;
-            self.last_idle_line = None;
-            self.next_log_update = None;
         }
     }
 
@@ -396,10 +383,9 @@ impl MonitorBurst {
             return None;
         }
         self.burst = None;
-        self.idle_since = Some(now);
-        self.idle_line_logged(now, wall);
+        self.idle_since = now;
         let mut lines = self.owner_summary();
-        lines.push(self.waiting_line());
+        lines.push(self.waiting_line(wall));
         Some(lines)
     }
 
@@ -423,60 +409,59 @@ impl MonitorBurst {
             .collect()
     }
 
-    /// Records that an idle line goes out at `now` / `wall`, and when the next one is due.
-    fn idle_line_logged(&mut self, now: Instant, wall: DateTime<Local>) {
-        self.last_idle_line = Some(now);
-        self.next_log_update = self
-            .next_check
-            .map(|next_check| next_idle_line_at(wall, next_check, self.poll_interval_secs));
-    }
-
-    /// `Monitor: all caught up, waiting for new uploads (checking every 10s, next check at
-    /// 19:55:10; next log update at 20:55:10)`.
+    /// `Monitor: all caught up, waiting for new uploads (checking every 10s, next check in 7s
+    /// at 2026-12-06 19:55:10; next log update by 2026-12-06 20:55:03)`.
     #[must_use]
-    pub fn waiting_line(&self) -> String {
+    pub fn waiting_line(&self, wall: DateTime<Local>) -> String {
         format!(
             "{}: all caught up, waiting for new uploads ({})",
             Self::LABEL,
-            self.schedule()
+            self.schedule(wall)
         )
     }
 
-    /// Returns the idle heartbeat line when one is due at `now` (`wall` on the local clock):
-    /// the monitor has had no work for [`IDLE_HEARTBEAT_INTERVAL`] since the last idle line.
-    pub fn idle_heartbeat(&mut self, now: Instant, wall: DateTime<Local>) -> Option<String> {
-        if self.burst.is_some() {
-            return None;
-        }
-        let Some(idle_since) = self.idle_since else {
-            // Idle from startup: count from the first check.
-            self.idle_since = Some(now);
-            self.last_idle_line = Some(now);
-            return None;
-        };
-        let last = self.last_idle_line.unwrap_or(idle_since);
-        if now.saturating_duration_since(last) < IDLE_HEARTBEAT_INTERVAL {
-            return None;
-        }
-        self.idle_line_logged(now, wall);
-        Some(format!(
-            "{}: idle, no new uploads for {}; still watching ({})",
+    /// The line logged after [`HEARTBEAT_AFTER`] without any other, at `now` (`wall` on the
+    /// local clock): how long the monitor has been idle, or how far the current burst is.
+    #[must_use]
+    pub fn heartbeat_line(&self, now: Instant, wall: DateTime<Local>) -> String {
+        let state = self.burst.as_ref().map_or_else(
+            || {
+                format!(
+                    "idle, no new uploads for {}; still watching",
+                    format_duration(now.saturating_duration_since(self.idle_since))
+                )
+            },
+            |burst| format!("still working, {}/{} done", burst.current, burst.total),
+        );
+        format!(
+            "{}: heartbeat: {state} ({})",
             Self::LABEL,
-            format_duration(now.saturating_duration_since(idle_since)),
-            self.schedule()
-        ))
+            self.schedule(wall)
+        )
     }
 
-    /// `checking every 10s, next check at 19:55:10; next log update at 20:55:10`.
-    fn schedule(&self) -> String {
+    /// Poll interval, date, time and countdown of the next poll, and when the log gets its next
+    /// line at the latest.
+    fn schedule(&self, wall: DateTime<Local>) -> String {
+        const STAMP: &str = "%Y-%m-%d %H:%M:%S";
         let every = format_duration(Duration::from_secs(u64::from(self.poll_interval_secs)));
         let next_check = self
             .next_check
-            .map(|next| format!(", next check at {}", next.format("%H:%M:%S")))
+            .map(|next| {
+                // Rounded up, and zero while an overrunning poll is still in flight.
+                let millis = next.signed_duration_since(wall).num_milliseconds();
+                let secs = u64::try_from(millis).unwrap_or(0).div_ceil(1000);
+                format!(
+                    ", next check in {} at {}",
+                    format_duration(Duration::from_secs(secs)),
+                    next.format(STAMP)
+                )
+            })
             .unwrap_or_default();
-        let next_log_update = self
-            .next_log_update
-            .map(|update| format!("; next log update at {}", update.format("%H:%M:%S")))
+        let next_log_update = TimeDelta::from_std(HEARTBEAT_AFTER)
+            .ok()
+            .and_then(|quiet| wall.checked_add_signed(quiet))
+            .map(|update| format!("; next log update by {}", update.format(STAMP)))
             .unwrap_or_default();
         format!("checking every {every}{next_check}{next_log_update}")
     }
@@ -489,34 +474,6 @@ struct OwnerProgress {
     queued: u64,
     /// How the finished ones ended.
     counts: RunCounts,
-}
-
-/// When the next idle line is logged, for one logged at `wall`.
-///
-/// The idle check runs after each poll, so the line goes out at the first poll at least
-/// [`IDLE_HEARTBEAT_INTERVAL`] after `wall`. Polls run at `next_check` and every
-/// `poll_interval_secs` after it; with a 10-minute interval that is up to 10 minutes past the
-/// hour.
-#[must_use]
-pub fn next_idle_line_at(
-    wall: DateTime<Local>,
-    next_check: DateTime<Local>,
-    poll_interval_secs: u32,
-) -> DateTime<Local> {
-    let interval = i64::from(poll_interval_secs.max(1));
-    let heartbeat = i64::try_from(IDLE_HEARTBEAT_INTERVAL.as_secs()).unwrap_or(i64::MAX);
-    let due = wall
-        .checked_add_signed(TimeDelta::seconds(heartbeat))
-        .unwrap_or(wall);
-    let wait = due.signed_duration_since(next_check).num_seconds().max(0);
-    // Whole intervals after `next_check`, rounded up so the poll is not before `due`.
-    let polls = wait
-        .saturating_add(interval.saturating_sub(1))
-        .checked_div(interval)
-        .unwrap_or(0);
-    next_check
-        .checked_add_signed(TimeDelta::seconds(polls.saturating_mul(interval)))
-        .unwrap_or(next_check)
 }
 
 /// When a poll starting now is followed by the next one, `poll_interval_secs` later.

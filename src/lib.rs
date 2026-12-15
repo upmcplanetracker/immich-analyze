@@ -24,6 +24,7 @@ pub mod circuit_breaker;
 pub mod config;
 pub mod error;
 pub mod health;
+pub mod heartbeat;
 pub mod host_manager;
 pub mod immich_api;
 pub mod monitor;
