@@ -8,7 +8,7 @@ use std::time::Duration;
 async fn the_heartbeat_fires_only_after_an_hour_of_silence() {
     let beats = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&beats);
-    let task = tokio::spawn(run(move || {
+    let task = tokio::spawn(run(HEARTBEAT_AFTER, move || {
         counter.fetch_add(1, Ordering::Relaxed);
         String::new()
     }));

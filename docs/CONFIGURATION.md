@@ -281,14 +281,14 @@ INFO  Monitor: all caught up, waiting for new uploads (checking every 10s, next 
 
 With several API keys, the progress line also shows how many of each user's uploads are done (`Eric Rickin 1/2`), and when the batch ends the monitor prints one summary line per user. With a single key these are left out.
 
-In monitor and combined mode, a heartbeat line is written whenever nothing else has been logged for an hour, whether the monitor is idle or in the middle of a batch of uploads:
+In monitor and combined mode, a heartbeat line is written whenever nothing else has been logged for `LOG_HEARTBEAT_MINUTES` (default 60, `0` turns it off; also `--log-heartbeat-minutes`), whether the monitor is idle or in the middle of a batch of uploads:
 
 ```
 INFO  Monitor: heartbeat: idle, no new uploads for 1h 00m; still watching (checking every 10s, next check in 3s at 2026-12-14 17:47:01; next log update by 2026-12-14 18:46:58)
 INFO  Monitor: heartbeat: still working, 2/5 done (checking every 10s, next check in 3s at 2026-12-14 17:47:01; next log update by 2026-12-14 18:46:58)
 ```
 
-So more than an hour of silence means the container needs a look. At the end of a library pass, the app lists the failed and blocked assets (the first 100 of each), counts the described and skipped ones, and prints the statistics. The descriptions themselves are in Immich, and `RUST_LOG=debug` lists everything that was left out. Bursts of more than 50 new uploads show skips in the progress line only, like the library pass. `RUST_LOG=debug` adds request details. API keys are never logged.
+So unless the heartbeat is off, a longer silence means the container needs a look. At the end of a library pass, the app lists the failed and blocked assets (the first 100 of each), counts the described and skipped ones, and prints the statistics. The descriptions themselves are in Immich, and `RUST_LOG=debug` lists everything that was left out. Bursts of more than 50 new uploads show skips in the progress line only, like the library pass. `RUST_LOG=debug` adds request details. API keys are never logged.
 
 ## Failing hosts and shared GPUs
 

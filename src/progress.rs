@@ -226,7 +226,7 @@ impl Indicator {
 /// A burst starts when the monitor queues assets while idle and ends when the last of them
 /// finishes. Uploads (and retries) that arrive during a burst raise its total, so the line reads
 /// `Monitor [ 40%] 2/5 (1m 20s, ETA: 2m 00s)` like the batch pass. Once the burst ends, the
-/// monitor says it is waiting and when it checks next. After [`HEARTBEAT_AFTER`] without a log
+/// monitor says it is waiting and when it checks next. After the heartbeat interval without a log
 /// line, [`Self::heartbeat_line`] says what it is doing.
 #[derive(Debug)]
 pub struct MonitorBurst {
@@ -238,6 +238,8 @@ pub struct MonitorBurst {
     owners: Vec<(String, OwnerProgress)>,
     /// Seconds between Immich polls, for the waiting line.
     poll_interval_secs: u32,
+    /// Quiet time before a heartbeat line; `None` when turned off.
+    heartbeat_after: Option<Duration>,
     /// When the monitor polls Immich next, if known.
     next_check: Option<DateTime<Local>>,
     /// When the last burst ended (or the monitor started), for the heartbeat.
@@ -254,9 +256,17 @@ impl MonitorBurst {
             burst: None,
             owners: Vec::new(),
             poll_interval_secs,
+            heartbeat_after: Some(HEARTBEAT_AFTER),
             next_check: None,
             idle_since: Instant::now(),
         }
+    }
+
+    /// Sets the heartbeat interval (default [`HEARTBEAT_AFTER`]); `None` when it is off.
+    #[must_use]
+    pub const fn with_heartbeat_after(mut self, after: Option<Duration>) -> Self {
+        self.heartbeat_after = after;
+        self
     }
 
     /// Adds `count` queued assets to the current burst, starting one if idle.
@@ -420,7 +430,7 @@ impl MonitorBurst {
         )
     }
 
-    /// The line logged after [`HEARTBEAT_AFTER`] without any other, at `now` (`wall` on the
+    /// The line logged after the heartbeat interval without any other, at `now` (`wall` on the
     /// local clock): how long the monitor has been idle, or how far the current burst is.
     #[must_use]
     pub fn heartbeat_line(&self, now: Instant, wall: DateTime<Local>) -> String {
@@ -458,8 +468,9 @@ impl MonitorBurst {
                 )
             })
             .unwrap_or_default();
-        let next_log_update = TimeDelta::from_std(HEARTBEAT_AFTER)
-            .ok()
+        let next_log_update = self
+            .heartbeat_after
+            .and_then(|after| TimeDelta::from_std(after).ok())
             .and_then(|quiet| wall.checked_add_signed(quiet))
             .map(|update| format!("; next log update by {}", update.format(STAMP)))
             .unwrap_or_default();
