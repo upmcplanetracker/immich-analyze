@@ -199,6 +199,9 @@ pub struct Args {
     /// Interval in seconds between retry attempts when waiting for Immich (at least 1)
     #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..))]
     pub wait_retry_interval: u64,
+    /// Minutes without log output before monitor mode writes a heartbeat line (0 to disable)
+    #[arg(long, env = "LOG_HEARTBEAT_MINUTES", default_value_t = 60)]
+    pub log_heartbeat_minutes: u32,
     /// Port for health check HTTP server (0 to disable)
     #[arg(long, default_value_t = 3000)]
     pub health_port: u16,

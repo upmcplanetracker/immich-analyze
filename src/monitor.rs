@@ -176,7 +176,9 @@ pub async fn run(
         slots: start
             .slots
             .unwrap_or_else(|| Slots::new(config.max_concurrent)),
-        progress: Arc::new(Mutex::new(MonitorBurst::new(config.api_poll_interval))),
+        progress: Arc::new(Mutex::new(
+            MonitorBurst::new(config.api_poll_interval).with_heartbeat_after(config.log_heartbeat),
+        )),
         unfinished: Arc::default(),
         checkpoint: start.checkpoint,
     };
@@ -184,9 +186,11 @@ pub async fn run(
     let progress = Arc::clone(&bg_ctx.progress);
     // Dropped with this future, which stops the heartbeat together with the monitor.
     let mut heartbeat = JoinSet::new();
-    heartbeat.spawn(crate::heartbeat::run(move || {
-        lock(&progress).heartbeat_line(std::time::Instant::now(), chrono::Local::now())
-    }));
+    if let Some(after) = config.log_heartbeat {
+        heartbeat.spawn(crate::heartbeat::run(after, move || {
+            lock(&progress).heartbeat_line(std::time::Instant::now(), chrono::Local::now())
+        }));
+    }
 
     info!("{}", rust_i18n::t!("monitor.api_monitoring_started"));
     info!("{}", rust_i18n::t!("monitor.stop_instructions"));
@@ -733,6 +737,7 @@ mod tests {
         MonitorConfig {
             overwrite_policy: OverwritePolicy::All,
             api_poll_interval: 10,
+            log_heartbeat: None,
             monitor_retry_attempts: 0,
             enrich_prompt: false,
             tag_limit: 0,

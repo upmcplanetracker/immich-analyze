@@ -212,3 +212,17 @@ fn state_dir_is_optional() {
         Some(std::path::Path::new("/state"))
     );
 }
+/// `--log-heartbeat-minutes`: default 60, a custom value, and 0 for off.
+#[test]
+fn log_heartbeat_minutes_defaults_to_an_hour_and_zero_turns_it_off() {
+    let heartbeat = |extra: &[&str]| {
+        let args = parse(extra);
+        MonitorConfig::from_args(&args).log_heartbeat
+    };
+    assert_eq!(heartbeat(&[]), Some(std::time::Duration::from_hours(1)));
+    assert_eq!(
+        heartbeat(&["--log-heartbeat-minutes", "15"]),
+        Some(std::time::Duration::from_mins(15))
+    );
+    assert_eq!(heartbeat(&["--log-heartbeat-minutes", "0"]), None);
+}

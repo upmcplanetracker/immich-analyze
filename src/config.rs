@@ -14,6 +14,8 @@ use crate::{
 pub struct MonitorConfig {
     pub overwrite_policy: OverwritePolicy,
     pub api_poll_interval: u32,
+    /// Quiet time before a heartbeat line; `None` when turned off.
+    pub log_heartbeat: Option<std::time::Duration>,
     pub monitor_retry_attempts: u32,
     pub enrich_prompt: bool,
     /// Maximum characters of tag text in an enriched prompt (`--limit-tags`).
@@ -31,6 +33,9 @@ impl MonitorConfig {
         Self {
             overwrite_policy: args.effective_overwrite_policy(),
             api_poll_interval: args.api_poll_interval,
+            log_heartbeat: (args.log_heartbeat_minutes > 0).then(|| {
+                std::time::Duration::from_secs(u64::from(args.log_heartbeat_minutes) * 60)
+            }),
             monitor_retry_attempts: args.monitor_retry_attempts,
             enrich_prompt: args.enrich_prompt,
             tag_limit: args.limit_tags,
