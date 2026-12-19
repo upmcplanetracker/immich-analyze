@@ -40,7 +40,8 @@ FROM alpine:3.25
 # ca-certificates: TLS trust store for HTTPS Immich / AI endpoints
 # curl: health check
 # tzdata: log timestamps follow TZ (e.g. TZ=America/New_York); UTC when unset
-RUN apk add --no-cache \
+# apk upgrade first: pulls the fixed busybox (CVE-2026-124747) ahead of the base image's rebuild.
+RUN apk upgrade --no-cache && apk add --no-cache \
     bash \
     ca-certificates \
     curl \
