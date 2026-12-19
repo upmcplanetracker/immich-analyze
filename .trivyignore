@@ -1,0 +1,6 @@
+# CVE-2026-124747: busybox wget FTP-resume heap overflow. Alpine's advisory lists
+# 1.38.0-r12 as the fix, but that package is not in the 3.25 repository yet, so
+# `apk upgrade` cannot install it. The image never runs busybox wget (it ships
+# its own client code), so exposure is nil. The entry expires on its own; if the
+# fixed busybox is published by then, delete it.
+CVE-2026-124747 exp:2027-02-01
