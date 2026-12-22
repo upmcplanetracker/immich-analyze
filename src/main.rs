@@ -71,6 +71,9 @@ struct Persistence {
     lock: Option<File>,
 }
 
+/// First wait before the startup model check is repeated; doubles from there.
+const MODEL_CHECK_WAIT: Duration = Duration::from_secs(5);
+
 /// First wait before a failed Immich request is sent again; doubles from there.
 const IMMICH_RETRY_BASE: Duration = Duration::from_secs(2);
 
@@ -170,6 +173,9 @@ async fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         Arc::new(provider)
     };
 
+    // Waiting for an AI host below can take a while; uploads made meanwhile count as new.
+    let connected_at = immich_api_provider.server_now();
+
     let http_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(args.timeout))
         .default_headers(default_headers())
@@ -198,9 +204,7 @@ async fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     );
 
     if !args.no_preflight_model_check
-        && let Err(err) = host_manager
-            .check_model_available_and_mark_unavailable_hosts()
-            .await
+        && let Err(err) = host_manager.wait_for_model(MODEL_CHECK_WAIT).await
     {
         let message = rust_i18n::t!(
             "error.model_preflight_check_failed",
@@ -230,9 +234,16 @@ async fn run(args: &Args) -> Result<(), Box<dyn Error>> {
                     .with_timezone(&chrono::Local)
                     .format("%Y-%m-%d %H:%M:%S %:z")
             );
+        } else {
+            info!(
+                "Watching for assets uploaded after {}",
+                connected_at
+                    .with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M:%S %:z")
+            );
         }
         let start = StartState {
-            watermark,
+            watermark: watermark.or(Some(connected_at)),
             state_dir: persistence.state_dir,
             checkpoint: persistence.checkpoint,
             ..StartState::default()

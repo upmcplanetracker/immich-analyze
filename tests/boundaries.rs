@@ -5,6 +5,7 @@ use clap::Parser as _;
 use immich_analyze::{
     args::{Args, Interface},
     asset_processing::{contain_panic, process_assets_with_retry_rounds},
+    circuit_breaker::BreakerState,
     error::AnalysisError,
     host_manager::{HostManager, ImageAnalysisResult},
     immich_api::{ApiProvider, AssetMetadata, AssetRef},
@@ -188,7 +189,7 @@ async fn a_failed_page_is_requested_again_in_a_full_listing() {
     mount(&server, "POST", route, response, 1).await;
 
     let listing = api(&server).list_assets(None).await.expect("listing works");
-    assert_eq!((listing.assets.len(), listing.failed_keys), (1, 0));
+    assert_eq!((listing.assets.len(), listing.failed_keys.len()), (1, 0));
 }
 
 /// Immich lists partners' assets, but refuses the write: do not spend a model run on them.
@@ -367,6 +368,38 @@ async fn errors_inside_a_200_answer_and_gateway_timeouts_are_retried() {
         let manager = hosts(vec![server.uri()], Interface::OpenRouter, 2);
         let result = analyze(&manager).await;
         assert_eq!(result.expect("retried").description, "a cat");
+    }
+}
+
+/// After a reboot the model server may start later than this app: wait instead of exiting.
+#[tokio::test]
+async fn startup_waits_for_a_host_that_is_not_up_yet() {
+    let server = MockServer::start().await;
+    let route = "/api/tags";
+    mount_first(&server, "GET", route, ResponseTemplate::new(503), 4).await;
+    let models = json!({ "models": [{ "name": "test-model" }] });
+    let up = ResponseTemplate::new(200).set_body_json(models);
+    mount(&server, "GET", route, up, 1).await;
+    mount(&server, "POST", "/api/chat", answer("a cat"), 1).await;
+    let manager = hosts(vec![server.uri()], Interface::Ollama, 1);
+    manager.wait_for_model(RETRY_BASE).await.expect("came up");
+    assert_eq!(
+        manager.breaker_state(&server.uri()),
+        BreakerState::Closed,
+        "no pause left over from the checks"
+    );
+    assert!(analyze(&manager).await.is_ok());
+}
+
+/// Waiting cannot fix a missing model or a refused key: stop with the reason.
+#[tokio::test]
+async fn startup_stops_when_waiting_cannot_help() {
+    let no_model = ResponseTemplate::new(200).set_body_json(json!({ "models": [] }));
+    for response in [no_model, ResponseTemplate::new(401)] {
+        let server = MockServer::start().await;
+        mount(&server, "GET", "/api/tags", response, 1).await;
+        let manager = hosts(vec![server.uri()], Interface::Ollama, 1);
+        assert!(manager.wait_for_model(RETRY_BASE).await.is_err());
     }
 }
 

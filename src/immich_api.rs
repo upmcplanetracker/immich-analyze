@@ -184,8 +184,8 @@ impl AssetMetadata {
 pub struct AssetListing {
     /// De-duplicated assets, in the order the keys listed them.
     pub assets: Vec<AssetRef>,
-    /// Number of keys whose listing failed. Their assets are missing from `assets`.
-    pub failed_keys: usize,
+    /// Indices of the keys whose listing failed. Their assets are missing from `assets`.
+    pub failed_keys: Vec<usize>,
     /// Assets listed without a generated thumbnail yet (no `thumbhash`), de-duplicated and
     /// excluding any asset another key listed with a thumbnail. Immich generates thumbnails in
     /// a job queue after the upload, so these usually become analyzable a little later.
@@ -1096,13 +1096,34 @@ impl ApiProvider {
     /// Lists analyzable assets across every key, reporting how many keys failed.
     ///
     /// `since` limits the listing to assets created after that ISO 8601 timestamp. Callers that
-    /// poll incrementally should not advance their cutoff while `failed_keys > 0`, or the failed
-    /// keys' assets from that window are never seen.
+    /// poll incrementally must keep the cutoff of every key in `failed_keys`, or its assets from
+    /// that window are never seen; see [`Self::list_assets_since`].
     ///
     /// # Errors
     /// Returns [`AnalysisError::InvalidConfig`] when the search URL cannot be built, and the
     /// last key's error when every key's listing failed.
     pub async fn list_assets(&self, since: Option<&str>) -> Result<AssetListing, AnalysisError> {
+        self.list_with_cutoffs(since, &HashMap::new()).await
+    }
+
+    /// Lists assets created after `since`, or after a key's own cutoff in `key_cutoffs` (by key
+    /// index) for keys that have to catch up.
+    ///
+    /// # Errors
+    /// Same as [`Self::list_assets`].
+    pub async fn list_assets_since(
+        &self,
+        since: &str,
+        key_cutoffs: &HashMap<usize, String>,
+    ) -> Result<AssetListing, AnalysisError> {
+        self.list_with_cutoffs(Some(since), key_cutoffs).await
+    }
+
+    async fn list_with_cutoffs(
+        &self,
+        since: Option<&str>,
+        key_cutoffs: &HashMap<usize, String>,
+    ) -> Result<AssetListing, AnalysisError> {
         let search_url = self.endpoint("/api/search/metadata")?;
 
         let mut listing = AssetListing::default();
@@ -1112,7 +1133,11 @@ impl ApiProvider {
         let mut last_error = None;
 
         for (key, client) in self.clients.iter().enumerate() {
-            match self.list_assets_for_key(client, &search_url, since).await {
+            let key_since = key_cutoffs.get(&key).map(String::as_str).or(since);
+            match self
+                .list_assets_for_key(client, &search_url, key_since)
+                .await
+            {
                 Ok(key_listing) => {
                     pending.extend(
                         key_listing
@@ -1158,13 +1183,13 @@ impl ApiProvider {
                             self.key_label(key)
                         );
                     }
-                    listing.failed_keys = listing.failed_keys.saturating_add(1);
+                    listing.failed_keys.push(key);
                     last_error = Some(err);
                 }
             }
         }
 
-        if listing.failed_keys == self.clients.len()
+        if listing.failed_keys.len() == self.clients.len()
             && let Some(err) = last_error
         {
             return Err(err);

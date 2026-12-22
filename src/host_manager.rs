@@ -295,6 +295,9 @@ fn failure_for(status: StatusCode, retry_after: Option<Duration>) -> Failure {
     }
 }
 
+/// Longest wait between two startup model checks.
+const MAX_MODEL_CHECK_WAIT: Duration = Duration::from_mins(1);
+
 enum HostCheck {
     Present,
     Missing { closest: Option<String> },
@@ -792,23 +795,47 @@ impl HostManager {
         }
     }
 
-    /// Verifies that at least one host serves the configured model,
-    /// marking the hosts that do not as unavailable.
+    /// Verifies that at least one host serves the configured model.
+    ///
+    /// Hosts without the model are left out for the rest of the run, and once another host is
+    /// usable, hosts that did not answer start with their circuit breaker open. While no host is
+    /// usable but one may still come up (unreachable, 5xx, 429: a model server that starts more
+    /// slowly after a reboot), the check is repeated after `first_wait`, doubling up to a minute,
+    /// for as long as it takes.
     ///
     /// # Errors
     /// Returns [`AnalysisError::NoHostsConfigured`] when no host is configured, and
-    /// [`AnalysisError::ModelNotFound`]
-    /// or the underlying request failure when every host was checked without success.
-    pub async fn check_model_available_and_mark_unavailable_hosts(
-        &self,
-    ) -> Result<(), AnalysisError> {
-        if self.hosts.is_empty() {
-            return Err(AnalysisError::NoHostsConfigured);
+    /// [`AnalysisError::ModelNotFound`] or the underlying failure when waiting cannot help (the
+    /// model is missing, the API key is refused).
+    pub async fn wait_for_model(&self, first_wait: Duration) -> Result<(), AnalysisError> {
+        let mut checks = 0_u32;
+        loop {
+            let failed = self.check_model().await?;
+            let Some(err) = failed else {
+                return Ok(());
+            };
+            checks = checks.saturating_add(1);
+            let wait = exponential(first_wait, checks, MAX_MODEL_CHECK_WAIT);
+            warn!(
+                "No AI host is ready yet ({}); checking again in {}s",
+                err.user_message(),
+                wait.as_secs()
+            );
+            sleep_with_heartbeat(wait).await;
         }
+    }
 
-        let mut last_error: Option<AnalysisError> = None;
+    /// Checks every host once. `Ok(None)` when one serves the model, `Ok(Some(_))` with a failure
+    /// that may pass when none does yet, `Err` when none ever will.
+    async fn check_model(&self) -> Result<Option<AnalysisError>, AnalysisError> {
+        let mut unanswered = Vec::new();
+        let mut may_pass: Option<AnalysisError> = None;
+        let mut final_error = AnalysisError::NoHostsConfigured;
         let mut at_least_one = false;
         for host in &self.hosts {
+            if self.is_permanently_unavailable(host) {
+                continue;
+            }
             let check = self.check_host(host).await;
             // Each check may take a full AI timeout (loading the model).
             mark_activity();
@@ -826,24 +853,35 @@ impl HostManager {
                         self.model_name
                     );
                     self.mark_host_unavailable_forever(host);
-                    last_error = Some(AnalysisError::ModelNotFound {
+                    final_error = AnalysisError::ModelNotFound {
                         model: self.model_name.clone(),
                         host: host.clone(),
                         closest,
-                    });
+                    };
                 }
                 HostCheck::Failed(err) => {
                     error!("Model preflight check failed for host {host}: {err}");
-                    self.mark_host_unavailable(host);
-                    last_error = Some(err);
+                    unanswered.push(host);
+                    if err.is_retryable() {
+                        may_pass = Some(err);
+                    } else {
+                        final_error = err;
+                    }
                 }
             }
         }
 
         if at_least_one {
-            Ok(())
+            // Not while still waiting: every repeated check would lengthen the pause, and the
+            // first analysis would sit it out although the host is up.
+            for host in unanswered {
+                self.mark_host_unavailable(host);
+            }
+            Ok(None)
+        } else if may_pass.is_some() {
+            Ok(may_pass)
         } else {
-            Err(last_error.unwrap_or(AnalysisError::NoHostsConfigured))
+            Err(final_error)
         }
     }
 

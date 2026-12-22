@@ -137,7 +137,7 @@ Values are checked at startup, and a value that can't be understood stops the co
 | `IMMICH_ANALYZE_LIMIT_TAGS` | With enrichment: the most tag text added to the prompt, in characters (0 = no limit) | `300` |
 | `IMMICH_ANALYZE_THUMBNAIL_SIZE` | Image sent to the model: `thumbnail` (fast), `preview`, or `fullsize` (slow) | `thumbnail` |
 | `IMMICH_ANALYZE_MAX_IMAGE_SIZE` | Shrink images whose longest side is larger than this many pixels (0 = never) | `0` |
-| `IMMICH_ANALYZE_PREFLIGHT_MODEL_CHECK` | At startup, check that a host serves the model. Hosts without it are skipped for the run | `true` |
+| `IMMICH_ANALYZE_PREFLIGHT_MODEL_CHECK` | At startup, check that a host serves the model. Hosts without it are skipped for the run. If no host answers yet, the app waits for one; if the model is missing everywhere or the key is refused, it stops | `true` |
 
 The default prompt is: *Create a detailed description for the image for proper image search functionality. In the response, provide only the description without introductory words. Also specify the image format (Wallpaper, Screenshot, Drawing, City photo, Selfie, etc.). The format must be correct. If in doubt, name the most likely option and don't think too long.*
 
@@ -200,6 +200,7 @@ Other safeguards at the edges:
 - **Text typed during an analysis wins.** An analysis takes a minute or more. Right before writing, the app reads the description again: with `none`, an asset that got a description in the meantime is left alone, and with `missing-ai` the caption as it is now is the one kept. (`all` replaces descriptions by design; with `PRESERVE_HUMAN` it also reads the current text right before writing.)
 - **Immich's clock is used for new uploads.** The monitor finds uploads by Immich's `createdAt`, which Immich stamps with its own clock. The app takes Immich's time from the `Date` header of its responses, so a container clock that is off, or corrected by NTP after boot, doesn't hide uploads. A difference of more than 5 seconds is logged once.
 - **An Immich outage is waited out.** If Immich stops answering in the middle of a pass (an update, a reboot), the app waits for it to come back and continues where it was. A description the model has already produced is kept and written then.
+- **A failing key catches up.** If one user's key can't list assets for a while, new uploads of the other users carry on. Once the key works again, all of its uploads since then are picked up.
 - **Interrupted answers are retried.** An answer cut off midway, from Immich or the AI host, counts as a failed connection and is retried, like a timeout.
 - **Failed assets get more chances.** After the library pass, assets that failed for a reason that may pass (a server error, an empty answer from the model) are tried up to three more times, after 1, 5 and 15 minutes. In `batch` mode the app exits after that.
 - **Doubtful answers never overwrite.** If Immich's answer for an asset can't be read or is about something else, the asset counts as failed. It is not treated as having no description.
