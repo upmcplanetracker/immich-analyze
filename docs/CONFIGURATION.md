@@ -98,7 +98,7 @@ Then run `docker compose up -d immich-analyze`. For `IMMICH_ANALYZE_MODE=batch`,
 
 `podman stop`, `systemctl --user stop`, `docker stop` and Ctrl+C stop the app right away in every mode. An analysis in progress is abandoned, and since each description is written in a single request, none is left half-written. What a restart picks up again is described in [Restarts, state and clocks](#restarts-state-and-clocks).
 
-The health endpoint (`:3000/health`) turns unhealthy only after the app has shown no activity for `IMMICH_ANALYZE_TIMEOUT` + 60 seconds. Waiting for a slow model, a retry, or a paused host all count as activity. It measures time with a monotonic clock, so a system clock corrected by NTP does not make a working container look stuck.
+The health endpoint (`:3000/health`) turns unhealthy only after the app has shown no activity for `IMMICH_ANALYZE_TIMEOUT` (or `_IMMICH_TIMEOUT`, if longer) + 60 seconds. Waiting for a slow model, a retry, a paused host, or Immich all count as activity. It measures time with a monotonic clock, so a system clock corrected by NTP does not make a working container look stuck.
 
 ## Settings
 
@@ -109,6 +109,8 @@ Values are checked at startup, and a value that can't be understood stops the co
 - Switches (`true`/`false` settings) also accept `yes`/`no`, `on`/`off` and `1`/`0`, in any case.
 - Numbers must be whole numbers. `IMMICH_ANALYZE_MAX_CONCURRENT`, `_TIMEOUT`, `_IMMICH_TIMEOUT`, `_API_POLL_INTERVAL` and `_WAIT_RETRY_INTERVAL` must be at least 1.
 - Spaces around values are ignored, and so are empty entries in comma-separated lists (`IMMICH_API_KEY=a, b,`).
+- A variable that is set but blank counts as not set.
+- AI host addresses must start with `http://` or `https://`.
 - An `IMMICH_ANALYZE_…` variable the app doesn't know, usually a typo, is reported in the log.
 
 **Immich**
@@ -156,7 +158,7 @@ The default prompt is: *Create a detailed description for the image for proper i
 | `IMMICH_ANALYZE_MAX_CONCURRENT` | Assets analyzed at the same time | `4` |
 | `IMMICH_ANALYZE_TIMEOUT` | Seconds allowed for one analysis, including time spent queued in the model server | `300` |
 | `IMMICH_ANALYZE_MAX_RETRIES` | Rounds through all hosts for one asset before it counts as failed (0 = keep trying) | `0` |
-| `IMMICH_ANALYZE_RETRY_DELAY_SECONDS` | First wait between retry rounds. It doubles each round | `5` |
+| `IMMICH_ANALYZE_RETRY_DELAY_SECONDS` | First wait between retry rounds (at least 1). It doubles each round | `5` |
 | `IMMICH_ANALYZE_MONITOR_RETRY_ATTEMPTS` | Monitor: how many times a new upload that failed for a passing reason is retried later (0 = never) | `5` |
 | `IMMICH_ANALYZE_BREAKER_FAILURE_THRESHOLD` | Failures in a row before a host is paused, see [Failing hosts](#failing-hosts-and-shared-gpus) | `3` |
 | `IMMICH_ANALYZE_UNAVAILABLE_DURATION` | First pause for a failing host, in seconds. It doubles each time | `60` |
@@ -197,7 +199,11 @@ Other safeguards at the edges:
 
 - **Text typed during an analysis wins.** An analysis takes a minute or more. Right before writing, the app reads the description again: with `none`, an asset that got a description in the meantime is left alone, and with `missing-ai` the caption as it is now is the one kept. (`all` replaces descriptions by design; with `PRESERVE_HUMAN` it also reads the current text right before writing.)
 - **Immich's clock is used for new uploads.** The monitor finds uploads by Immich's `createdAt`, which Immich stamps with its own clock. The app takes Immich's time from the `Date` header of its responses, so a container clock that is off, or corrected by NTP after boot, doesn't hide uploads. A difference of more than 5 seconds is logged once.
-- **Interrupted answers are retried.** An AI answer cut off midway counts as a failure of that host and is retried, like a timeout.
+- **An Immich outage is waited out.** If Immich stops answering in the middle of a pass (an update, a reboot), the app waits for it to come back and continues where it was. A description the model has already produced is kept and written then.
+- **Interrupted answers are retried.** An answer cut off midway, from Immich or the AI host, counts as a failed connection and is retried, like a timeout.
+- **Failed assets get more chances.** After the library pass, assets that failed for a reason that may pass (a server error, an empty answer from the model) are tried up to three more times, after 1, 5 and 15 minutes. In `batch` mode the app exits after that.
+- **Doubtful answers never overwrite.** If Immich's answer for an asset can't be read or is about something else, the asset counts as failed. It is not treated as having no description.
+- **One instance per state directory.** A second one stops at startup instead of analyzing the same assets.
 - **Known limit:** Immich lists the library page by page. If assets are deleted while the listing runs, an asset can slip from one page to the next and be missed until the next library pass.
 
 ## API key permissions
@@ -218,7 +224,7 @@ Immich only lets the owner of an asset change its description. To describe every
 
 - Each asset is read and written with its owner's key. Assets shared with several users (partner sharing) are only processed once.
 - If one key fails, for example because it expired or lacks a permission, the others keep working. At startup, the log shows how many assets each key found (`Immich key #2: 1038 assets listed`). If a key shows `0 assets`, check its permissions.
-- Assets whose owner has no key here can't be written, so they show up as failures.
+- Assets whose owner has no key here can't be written. If every key has `user.read`, they are left out from the start (the log says how many). Otherwise each costs an analysis and shows up as a failure.
 - With `user.read`, log lines name the owner (`Finished processing: [Melissa] 82e3…`), and the statistics at the end show totals for each user. The monitor's progress line and the end of each batch of new uploads show them per user too.
 
 ## Existing descriptions
@@ -308,6 +314,7 @@ With OpenRouter, the defaults are fine.
 - **Model not found at startup:** check the model name against `curl http://ollama:11434/api/tags` (Ollama) or the server's model list.
 - **Slow analysis:** keep the `thumbnail` size. If descriptions miss detail, try `IMMICH_ANALYZE_THUMBNAIL_SIZE=preview` with `IMMICH_ANALYZE_MAX_IMAGE_SIZE=1024`.
 - **Hosts keep getting paused:** see [Failing hosts and shared GPUs](#failing-hosts-and-shared-gpus).
+- **`another immich-analyze is using it` at startup:** two containers share one state volume. Stop one, or give each its own.
 - **`Cannot use state directory` at startup:** the volume isn't writable by the container user (10001). A new named volume gets the right owner automatically; for a bind mount, run `podman unshare chown 10001:10001 <dir>` (rootless Podman) or `chown 10001:10001 <dir>` (Docker).
 - **`Immich's clock is …s ahead of/behind this container's`:** harmless for new-upload detection, which uses Immich's clock, but log timestamps and Immich's differ. Check NTP on both hosts.
 - **Need more detail:** run with `RUST_LOG=debug`.
@@ -321,5 +328,7 @@ cargo clippy --all-targets -- -Dwarnings
 cargo test
 tests/entrypoint_test.sh
 ```
+
+The **CI** workflow runs the same checks on every pull request and also builds the image.
 
 To publish an image, push a `v*` tag. The **Docker** workflow builds amd64 and arm64 and pushes one multi-arch tag. It can also be started by hand from the Actions tab to rebuild an existing tag.

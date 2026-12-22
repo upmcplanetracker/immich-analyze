@@ -3,7 +3,7 @@
 use clap::Parser as _;
 use immich_analyze::{
     args::{Args, OverwritePolicy},
-    asset_processing::{display_results, process_assets_concurrently_with_slots},
+    asset_processing::{BATCH_RETRY_WAITS, display_results, process_assets_with_retry_rounds},
     circuit_breaker::BreakerConfig,
     config::MonitorConfig,
     health,
@@ -11,7 +11,7 @@ use immich_analyze::{
     immich_api::{ApiProvider, AssetRef},
     monitor::{self, StartState},
     notify,
-    progress::{Indicator, format_duration},
+    progress::format_duration,
     slots::Slots,
     state::{Checkpoint, StateDir, needs_checkpoint, pass_fingerprint},
     utils::{default_headers, format_error_chain, init_logger, validate_args},
@@ -19,7 +19,7 @@ use immich_analyze::{
 use log::{error, info, warn};
 use tokio::signal::unix::{SignalKind, signal};
 
-use std::{error::Error, num::NonZeroU32, sync::Arc, time::Duration};
+use std::{error::Error, fs::File, num::NonZeroU32, sync::Arc, time::Duration};
 
 rust_i18n::i18n!("locales", fallback = "en");
 
@@ -41,7 +41,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     // Start health check HTTP server for Docker HEALTHCHECK
     let health_port = args.health_port;
-    let stale_after = health::stale_after(args.timeout);
+    let stale_after = health::stale_after(args.timeout.max(args.immich_timeout));
     tokio::spawn(async move {
         health::start_health_server(health_port, stale_after).await;
     });
@@ -67,7 +67,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
 struct Persistence {
     state_dir: Option<Arc<StateDir>>,
     checkpoint: Option<Arc<Checkpoint>>,
+    /// Keeps a second instance out of the state directory while this one runs.
+    lock: Option<File>,
 }
+
+/// First wait before a failed Immich request is sent again; doubles from there.
+const IMMICH_RETRY_BASE: Duration = Duration::from_secs(2);
 
 /// Opens `--state-dir` (failing fast when it is unusable) and, for policy `all`, the pass
 /// checkpoint. Without a state directory, warns about what a restart would cost.
@@ -86,9 +91,13 @@ fn open_persistence(args: &Args) -> Result<Persistence, Box<dyn Error>> {
         return Ok(Persistence {
             state_dir: None,
             checkpoint: None,
+            lock: None,
         });
     };
     let state_dir = StateDir::open(dir)
+        .map_err(|err| format!("Cannot use state directory {}: {err}", dir.display()))?;
+    let lock = state_dir
+        .lock()
         .map_err(|err| format!("Cannot use state directory {}: {err}", dir.display()))?;
     info!("State directory: {}", state_dir.path().display());
     let checkpoint = if needs_checkpoint(args) {
@@ -109,12 +118,14 @@ fn open_persistence(args: &Args) -> Result<Persistence, Box<dyn Error>> {
     Ok(Persistence {
         state_dir: Some(Arc::new(state_dir)),
         checkpoint,
+        lock,
     })
 }
 
 /// Connects to Immich and the AI hosts, then runs the selected mode.
 async fn run(args: &Args) -> Result<(), Box<dyn Error>> {
-    let persistence = open_persistence(args)?;
+    let mut persistence = open_persistence(args)?;
+    let _lock = persistence.lock.take();
     let immich_api_provider = {
         let api_url = args
             .immich_api_url
@@ -127,7 +138,8 @@ async fn run(args: &Args) -> Result<(), Box<dyn Error>> {
             api_url,
             &args.immich_api_keys,
             Duration::from_secs(args.immich_timeout),
-        )?;
+        )?
+        .with_transient_retries(IMMICH_RETRY_BASE);
         if !args.no_wait_for_immich {
             let timeout_display = if args.wait_timeout == 0 {
                 "∞".to_owned()
@@ -162,6 +174,8 @@ async fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         .timeout(Duration::from_secs(args.timeout))
         .default_headers(default_headers())
         .build()?;
+    // Zero would hammer a host that refuses connections as fast as the CPU allows.
+    let retry_delay = Duration::from_secs(args.retry_delay_seconds.max(1));
     let host_manager = Arc::new(
         HostManager::new(
             args.hosts.clone(),
@@ -170,7 +184,7 @@ async fn run(args: &Args) -> Result<(), Box<dyn Error>> {
             args.model_name.clone(),
             args.timeout,
             NonZeroU32::new(args.max_retries),
-            Duration::from_secs(args.retry_delay_seconds),
+            retry_delay,
             Duration::from_secs(args.unavailable_duration),
             args.api_key.clone(),
             args.max_image_size,
@@ -178,8 +192,8 @@ async fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         .with_breaker_config(BreakerConfig {
             failure_threshold: args.breaker_failure_threshold,
             base_cooldown: Duration::from_secs(args.unavailable_duration),
-            max_cooldown: Duration::from_secs(args.breaker_max_cooldown),
-            rate_limit_backoff: Duration::from_secs(args.retry_delay_seconds),
+            max_cooldown: Duration::from_secs(args.breaker_max_cooldown).max(retry_delay),
+            rate_limit_backoff: retry_delay,
         }),
     );
 
@@ -204,7 +218,10 @@ async fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         let watermark = persistence
             .state_dir
             .as_ref()
-            .and_then(|state| state.load_watermark())
+            .map(|state| state.load_watermark())
+            .transpose()
+            .map_err(|err| format!("Cannot read the monitor's saved resume point: {err}"))?
+            .flatten()
             .map(|saved| saved.min(immich_api_provider.server_now()));
         if let Some(resume) = watermark {
             info!(
@@ -266,7 +283,7 @@ async fn run_combined_mode(
         checkpoint: checkpoint.clone(),
     };
 
-    let batch_handle = {
+    let mut batch_handle = {
         let args_clone = args.clone();
         let immich_api_provider_clone = Arc::clone(&immich_api_provider);
         let host_manager_clone = Arc::clone(&host_manager);
@@ -300,13 +317,21 @@ async fn run_combined_mode(
         "{}",
         rust_i18n::t!("main.monitor_mode_started_in_background")
     );
-    run_monitor_mode(args, immich_api_provider, host_manager, start).await;
-    if let Err(err) = batch_handle.await {
-        error!(
-            "{}",
-            rust_i18n::t!("error.batch_mode_failed", error = format_error_chain(&err))
-        );
+    // The monitor never returns, so the batch task has to be watched alongside it: if it dies,
+    // stop with an error and let the restart policy resume the pass. Monitoring on without it
+    // would look healthy while the library stays undescribed.
+    let monitoring = run_monitor_mode(args, immich_api_provider, host_manager, start);
+    tokio::pin!(monitoring);
+    tokio::select! {
+        () = &mut monitoring => return Ok(()),
+        finished = &mut batch_handle => if let Err(err) = finished {
+            let message =
+                rust_i18n::t!("error.batch_mode_failed", error = format_error_chain(&err));
+            error!("{message}");
+            return Err(message.into());
+        },
     }
+    monitoring.await;
     Ok(())
 }
 
@@ -370,19 +395,14 @@ async fn run_batch_mode(
     }
 
     let started = std::time::Instant::now();
-    let progress = Arc::new(tokio::sync::Mutex::new(Indicator::new(
-        assets.len() as u64,
-        &rust_i18n::t!("progress.processing_complete"),
-    )));
-
-    let results = process_assets_concurrently_with_slots(
+    let results = process_assets_with_retry_rounds(
         assets,
         immich_api_provider,
         args,
-        progress,
         host_manager,
         slots,
         checkpoint,
+        &BATCH_RETRY_WAITS,
     )
     .await;
 

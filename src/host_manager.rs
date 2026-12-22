@@ -7,8 +7,8 @@ use crate::{
     error::{AnalysisError, Subject},
     health::{mark_activity, sleep_with_heartbeat},
     utils::{
-        ProviderMessageClass, classify_provider_message, closest_name, format_error_chain,
-        image_bytes_to_png_base64, is_model_served,
+        ProviderMessageClass, classify_provider_message, clean_ai_text, closest_name,
+        format_error_chain, image_bytes_to_png_base64, is_model_served,
     },
 };
 use bytes::Bytes;
@@ -102,6 +102,47 @@ impl Interface {
                     .then(|| trimmed.to_owned())
             }
         }
+    }
+
+    /// The error a host reported inside a 200 answer, with its HTTP status when it names one.
+    ///
+    /// `OpenRouter` and proxies such as `LiteLLM` commit to a 200 before the model behind them
+    /// has answered, so its rate limits and outages arrive in the body. A message that reads as
+    /// transient but has no code counts as 503.
+    #[must_use]
+    pub fn error_in_body(self, json_value: &Value) -> Option<(Option<StatusCode>, String)> {
+        let error = json_value
+            .get("error")
+            .or_else(|| json_value.pointer("/choices/0/error"))
+            .filter(|error| !error.is_null())?;
+        let message = error
+            .as_str()
+            .or_else(|| error.get("message").and_then(Value::as_str))
+            .map_or_else(|| error.to_string(), str::to_owned);
+        let status = error
+            .get("code")
+            .and_then(|code| {
+                code.as_u64()
+                    .or_else(|| code.as_str().and_then(|text| text.parse().ok()))
+            })
+            .and_then(|code| u16::try_from(code).ok())
+            .and_then(|code| StatusCode::from_u16(code).ok())
+            .filter(|status| status.is_client_error() || status.is_server_error())
+            .or_else(|| {
+                (classify_provider_message(&message) == ProviderMessageClass::Transient)
+                    .then_some(StatusCode::SERVICE_UNAVAILABLE)
+            });
+        Some((status, message))
+    }
+
+    /// Whether the model stopped at its output or context limit, so the text ends mid-way.
+    #[must_use]
+    pub fn is_cut_short(self, json_value: &Value) -> bool {
+        let reason = match self {
+            Self::Ollama => json_value.get("done_reason"),
+            Self::Llamacpp | Self::OpenRouter => json_value.pointer("/choices/0/finish_reason"),
+        };
+        reason.and_then(Value::as_str) == Some("length")
     }
 
     /// Builds the minimal test completion request body for the given interface.
@@ -231,6 +272,26 @@ impl Interface {
                 ),
             ]),
         }
+    }
+}
+
+/// Which error of a sweep over the hosts to go by, given the one kept so far.
+///
+/// A host that is only down for now outweighs one that can never answer (wrong key, model not
+/// loaded): giving up on the asset because of the latter would lose it to a passing outage.
+fn sweep_error(kept: Option<AnalysisError>, new: AnalysisError) -> AnalysisError {
+    match kept {
+        Some(earlier) if earlier.is_retryable() && new.is_host_specific() => earlier,
+        _ => new,
+    }
+}
+
+/// What a failed request with `status` tells the host's circuit breaker.
+fn failure_for(status: StatusCode, retry_after: Option<Duration>) -> Failure {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        Failure::RateLimited { retry_after }
+    } else {
+        Failure::Fault
     }
 }
 
@@ -460,9 +521,10 @@ impl HostManager {
         let endpoint = self.interface.endpoint();
 
         let mut attempt: u32 = 0;
-        let mut last_error = None;
         loop {
             attempt = attempt.saturating_add(1);
+            // Per sweep, so that an old outage does not hide what the hosts answer now.
+            let mut last_error = None;
 
             if attempt > 1 {
                 info!(
@@ -575,36 +637,56 @@ impl HostManager {
                                             message: provider_message,
                                         });
                                     }
-                                    let content = self.interface.parse_response(&json_value);
+                                    let content = self
+                                        .interface
+                                        .parse_response(&json_value)
+                                        .map(clean_ai_text);
 
-                                    if let Some(raw_description) = content {
-                                        let description = raw_description.trim().to_owned();
-                                        if description.is_empty() {
-                                            warn!("Empty response for image: {asset_id}");
-                                            last_error =
-                                                Some(AnalysisError::EmptyResponse { asset_id });
-                                        } else {
-                                            info!(
-                                                "{:?} analysis successful for {}, description length: {}",
-                                                self.interface,
-                                                asset_id,
-                                                description.len()
+                                    if let Some(description) =
+                                        content.as_ref().filter(|text| !text.is_empty())
+                                    {
+                                        if self.interface.is_cut_short(&json_value) {
+                                            warn!(
+                                                "The answer for {asset_id} hit the model's length limit; its description may end mid-sentence"
                                             );
-                                            lease.succeed();
-                                            return Ok(ImageAnalysisResult {
-                                                description,
-                                                asset_id,
-                                            });
                                         }
-                                    } else {
-                                        error!(
-                                            "Failed to extract content from response for {asset_id}"
+                                        info!(
+                                            "{:?} analysis successful for {}, description length: {}",
+                                            self.interface,
+                                            asset_id,
+                                            description.len()
                                         );
-                                        last_error = Some(AnalysisError::JsonParsing {
-                                            subject: Subject::Asset(asset_id),
-                                            error: "No content field found in response".to_owned(),
+                                        lease.succeed();
+                                        return Ok(ImageAnalysisResult {
+                                            description: description.clone(),
+                                            asset_id,
                                         });
                                     }
+                                    let error = match self.interface.error_in_body(&json_value) {
+                                        Some((Some(code), response)) => AnalysisError::HttpError {
+                                            status: code,
+                                            subject: Subject::Asset(asset_id),
+                                            response,
+                                        },
+                                        Some((None, message)) => AnalysisError::JsonParsing {
+                                            subject: Subject::Asset(asset_id),
+                                            error: message,
+                                        },
+                                        None if content.is_some() => {
+                                            AnalysisError::EmptyResponse { asset_id }
+                                        }
+                                        None => AnalysisError::JsonParsing {
+                                            subject: Subject::Asset(asset_id),
+                                            error: "No content field found in response".to_owned(),
+                                        },
+                                    };
+                                    warn!("No usable answer for {asset_id} from {host}: {error}");
+                                    if let AnalysisError::HttpError { status: code, .. } = &error
+                                        && error.is_retryable()
+                                    {
+                                        failure = Some(failure_for(*code, None));
+                                    }
+                                    last_error = Some(sweep_error(last_error, error));
                                 }
                                 Err(parse_error) => {
                                     error!(
@@ -614,10 +696,7 @@ impl HostManager {
                                         subject: Subject::Asset(asset_id),
                                         error: format_error_chain(&parse_error),
                                     };
-                                    if !error.is_retryable() {
-                                        return Err(error);
-                                    }
-                                    last_error = Some(error);
+                                    last_error = Some(sweep_error(last_error, error));
                                 }
                             }
                         } else {
@@ -653,15 +732,12 @@ impl HostManager {
                                     response: response_text,
                                 }
                             };
-                            if !error.is_retryable() {
+                            if error.is_retryable() {
+                                failure = Some(failure_for(status, retry_after));
+                            } else if !error.is_host_specific() {
                                 return Err(error);
                             }
-                            failure = Some(if status == StatusCode::TOO_MANY_REQUESTS {
-                                Failure::RateLimited { retry_after }
-                            } else {
-                                Failure::Fault
-                            });
-                            last_error = Some(error);
+                            last_error = Some(sweep_error(last_error, error));
                         }
                     }
                     Ok(Err(err)) => {
@@ -711,10 +787,9 @@ impl HostManager {
                 );
                 sleep_with_heartbeat(delay).await;
             } else {
-                break;
+                return Err(last_error.unwrap_or(AnalysisError::AllHostsUnavailable));
             }
         }
-        Err(last_error.unwrap_or(AnalysisError::AllHostsUnavailable))
     }
 
     /// Verifies that at least one host serves the configured model,
@@ -734,7 +809,10 @@ impl HostManager {
         let mut last_error: Option<AnalysisError> = None;
         let mut at_least_one = false;
         for host in &self.hosts {
-            match self.check_host(host).await {
+            let check = self.check_host(host).await;
+            // Each check may take a full AI timeout (loading the model).
+            mark_activity();
+            match check {
                 HostCheck::Present => {
                     info!(
                         "Configured model '{}' found on host {host}",

@@ -4,8 +4,8 @@
 #
 # IMMICH_API_URL, IMMICH_API_KEY, IMMICH_ANALYZE_API_KEY,
 # IMMICH_ANALYZE_MONITOR_RETRY_ATTEMPTS, IMMICH_ANALYZE_LIMIT_TAGS,
-# IMMICH_ANALYZE_IMMICH_TIMEOUT and IMMICH_ANALYZE_STATE_DIR are read from the
-# environment by the binary itself, so they are not turned into arguments here.
+# IMMICH_ANALYZE_IMMICH_TIMEOUT, IMMICH_ANALYZE_STATE_DIR and LOG_HEARTBEAT_MINUTES are
+# read from the environment by the binary itself, so they are only trimmed here.
 #
 # Settings are checked strictly: a value that cannot be understood stops the
 # container instead of being skipped. A skipped IMMICH_ANALYZE_PRESERVE_HUMAN=TRUE
@@ -38,6 +38,22 @@ trimmed() {
     local value="$1"
     value="${value#"${value%%[![:space:]]*}"}"
     printf '%s' "${value%"${value##*[![:space:]]}"}"
+}
+
+# normalize_env ENV_NAME: for variables the binary reads itself. Exports the value without
+# surrounding whitespace, or unsets it when blank (`FOO=` in an env file, `${FOO:-}` in Compose).
+# Untrimmed, a state directory of "/state<CR>" is a different directory, outside the volume.
+normalize_env() {
+    local value
+    if [[ -z "${!1+set}" ]]; then
+        return
+    fi
+    value="$(trimmed "${!1}")"
+    if [[ -n "$value" ]]; then
+        export "$1=$value"
+    else
+        unset "$1"
+    fi
 }
 
 # add_number ENV_NAME FLAG: like add_value, but only for non-negative integers.
@@ -100,6 +116,12 @@ known_vars=(
 )
 
 # --- Validation --------------------------------------------------------------
+for name in IMMICH_API_URL IMMICH_API_KEY IMMICH_ANALYZE_API_KEY \
+    IMMICH_ANALYZE_MONITOR_RETRY_ATTEMPTS IMMICH_ANALYZE_LIMIT_TAGS \
+    IMMICH_ANALYZE_IMMICH_TIMEOUT IMMICH_ANALYZE_STATE_DIR LOG_HEARTBEAT_MINUTES; do
+    normalize_env "$name"
+done
+
 for name in $(compgen -e); do
     if [[ "$name" == IMMICH_ANALYZE_* && " ${known_vars[*]} " != *" $name "* ]]; then
         echo "WARNING: unknown setting $name is ignored (misspelled?)" >&2

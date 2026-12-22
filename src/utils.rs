@@ -73,6 +73,21 @@ pub fn default_headers() -> HeaderMap {
     headers
 }
 
+/// Prepares text from a model for storage: removes control characters and `[AI]`/`[/AI]` markers.
+///
+/// Immich's database refuses NUL, so the write would fail every time. A marker inside the text
+/// would end the stored block early, and the rest would count as human text.
+#[must_use]
+pub fn clean_ai_text(text: &str) -> String {
+    text.replace("[AI]", "")
+        .replace("[/AI]", "")
+        .chars()
+        .filter(|chr| !chr.is_control() || matches!(chr, '\n' | '\t'))
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
 static AI_BLOCK_PATTERN: OnceLock<Regex> = OnceLock::new();
 
 /// Returns the regex matching `[AI]...[/AI]` blocks in stored descriptions.
@@ -204,11 +219,12 @@ pub async fn build_final_description(
     existing_description: Option<String>,
     disable_ai_wrapper: bool,
 ) -> Result<String, AnalysisError> {
+    let ai_text = clean_ai_text(&analysis.description);
     if disable_ai_wrapper {
-        return Ok(analysis.description.trim().to_owned());
+        return Ok(ai_text);
     }
 
-    let ai_wrapped = format!("[AI]\n{}\n[/AI]", analysis.description.trim());
+    let ai_wrapped = format!("[AI]\n{ai_text}\n[/AI]");
 
     if !keep_human_text {
         return Ok(ai_wrapped);
@@ -310,6 +326,18 @@ pub fn validate_args(args: &crate::args::Args) -> Result<(), Box<dyn Error>> {
                 "{}",
                 rust_i18n::t!("warning.preserve_human_with_policy_none")
             );
+        }
+        for host in &args.hosts {
+            // `ollama:11434` parses as a URL with the scheme `ollama`; every request to it
+            // would fail and be retried forever.
+            let is_http = url::Url::parse(host)
+                .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"));
+            if !is_http {
+                return Err(format!(
+                    "AI host {host:?} is not a URL starting with http:// or https://"
+                )
+                .into());
+            }
         }
         Ok(())
     }

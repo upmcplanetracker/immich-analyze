@@ -48,15 +48,17 @@ pub async fn sleep_with_heartbeat(duration: Duration) {
     }
 }
 
-/// How long the process may go without activity before the health endpoint reports
-/// unhealthy: one full AI request (`ai_timeout_secs`) plus a margin, but at least 120 s.
+/// How long the process may go without activity before the health endpoint reports unhealthy.
+///
+/// That is the longest single request (`longest_request_secs`, the larger of the AI and the
+/// Immich timeout) plus a margin, but at least 120 s.
 ///
 /// Activity is marked when an AI request starts and ends, during backoff waits, while every
-/// host is paused by its circuit breaker, and on every monitor poll, so the longest silent
+/// host is paused by its circuit breaker, after every Immich request, and on every monitor poll, so the longest silent
 /// stretch is a single request.
 #[must_use]
-pub const fn stale_after(ai_timeout_secs: u64) -> u64 {
-    let request = ai_timeout_secs.saturating_add(STALE_MARGIN_SECS);
+pub const fn stale_after(longest_request_secs: u64) -> u64 {
+    let request = longest_request_secs.saturating_add(STALE_MARGIN_SECS);
     if request > MIN_STALE_SECS {
         request
     } else {
@@ -115,6 +117,8 @@ pub async fn start_health_server(port: u16, stale_after_secs: u64) {
             }
             Err(err) => {
                 error!("Health server accept error: {err}");
+                // Out of file descriptors, for example: fails again at once, so do not spin.
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
     }
