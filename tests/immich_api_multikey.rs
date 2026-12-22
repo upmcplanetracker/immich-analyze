@@ -238,7 +238,7 @@ async fn one_failing_key_does_not_hide_the_other_keys_assets() {
     let api = provider(&server);
 
     let listing = api.list_assets(None).await.expect("one key still works");
-    assert_eq!(listing.failed_keys, 1);
+    assert_eq!(listing.failed_keys.len(), 1);
     let ids: Vec<Uuid> = listing.assets.iter().map(|asset| asset.id).collect();
     assert_eq!(ids, vec![ASSET_TWO]);
 }

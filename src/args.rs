@@ -240,11 +240,17 @@ pub fn clean_list(values: &[String]) -> Vec<String> {
 }
 
 impl Args {
-    /// Normalizes the comma-separated lists read from the environment: see [`clean_list`].
+    /// Normalizes the comma-separated lists read from the environment (see [`clean_list`]) and
+    /// the AI key: a stray line ending in it makes every request unbuildable, a blank one is none.
     /// Call once after parsing, before the values are used.
     pub fn normalize(&mut self) {
         self.immich_api_keys = clean_list(&self.immich_api_keys);
         self.hosts = clean_list(&self.hosts);
+        self.api_key = self
+            .api_key
+            .take()
+            .map(|key| key.trim().to_owned())
+            .filter(|key| !key.is_empty());
     }
 
     #[must_use]

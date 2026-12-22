@@ -1,16 +1,19 @@
 use crate::{
     args::ThumbnailSize,
+    circuit_breaker::exponential,
     error::{AnalysisError, Subject},
+    health::{mark_activity, sleep_with_heartbeat},
     utils::{default_headers, format_error_chain},
 };
 use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
-use log::{debug, info, warn};
+use log::{debug, error, info, warn};
 use reqwest::{
     Client, RequestBuilder, Response, StatusCode,
     header::{DATE, HeaderValue},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::DeserializeOwned};
+use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -21,6 +24,36 @@ use std::{
 };
 use url::Url;
 use uuid::Uuid;
+
+/// Reads an optional field, treating a value of an unexpected type or range as absent.
+///
+/// Immich copies EXIF data from the files, so odd values (a rating of 255, a text ISO) reach the
+/// API. They only feed the prompt and must not make the whole asset, or a listing page of 1000
+/// assets, unreadable.
+fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+/// Like [`lenient`] for a list: unreadable entries are left out.
+fn lenient_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let value = Value::deserialize(deserializer)?;
+    let Value::Array(entries) = value else {
+        return Ok(Vec::new());
+    };
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value(entry).ok())
+        .collect())
+}
 
 /// Reference to an asset with minimal metadata needed for processing.
 #[derive(Debug, Clone)]
@@ -35,14 +68,14 @@ pub struct AssetRef {
 pub struct AssetResponse {
     pub id: String,
     /// Immich user ID of the asset's owner (present in search results and asset lookups).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub owner_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub exif_info: Option<ExifInfo>,
     #[serde(default)]
     pub thumbhash: Option<String>,
     /// When the asset was uploaded to Immich (Immich ≥ 1.142; absent on older servers).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub created_at: Option<String>,
 }
 
@@ -58,8 +91,9 @@ pub struct PendingAsset {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersonInfo {
-    pub name: String,
     #[serde(default)]
+    pub name: String,
+    #[serde(default, deserialize_with = "lenient")]
     pub birth_date: Option<String>,
 }
 
@@ -73,33 +107,35 @@ pub struct TagInfo {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExifInfo {
+    /// Strict on purpose: a description that cannot be read must fail the lookup, because
+    /// treating it as "no description" would overwrite it.
     #[serde(default)]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub city: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub state: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub country: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub make: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub model: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub date_time_original: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub lens_model: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub exposure_time: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub f_number: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub focal_length: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub iso: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub rating: Option<i8>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub time_zone: Option<String>,
 }
 
@@ -107,23 +143,26 @@ pub struct ExifInfo {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetMetadata {
+    /// Checked against the requested asset by [`ApiProvider::get_asset_metadata`].
     #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
     pub original_file_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub r#type: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub file_created_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub local_date_time: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub height: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub width: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub original_mime_type: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     pub people: Vec<PersonInfo>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     pub tags: Vec<TagInfo>,
     #[serde(default)]
     pub exif_info: Option<ExifInfo>,
@@ -145,8 +184,8 @@ impl AssetMetadata {
 pub struct AssetListing {
     /// De-duplicated assets, in the order the keys listed them.
     pub assets: Vec<AssetRef>,
-    /// Number of keys whose listing failed. Their assets are missing from `assets`.
-    pub failed_keys: usize,
+    /// Indices of the keys whose listing failed. Their assets are missing from `assets`.
+    pub failed_keys: Vec<usize>,
     /// Assets listed without a generated thumbnail yet (no `thumbhash`), de-duplicated and
     /// excluding any asset another key listed with a thumbnail. Immich generates thumbnails in
     /// a job queue after the upload, so these usually become analyzable a little later.
@@ -163,9 +202,10 @@ struct AssetSearchResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AssetSearchResult {
-    items: Vec<AssetResponse>,
+    /// Parsed one by one, so an unreadable entry costs that asset and not the whole listing.
+    items: Vec<Value>,
     #[serde(default)]
-    next_page: Option<String>,
+    next_page: Option<Value>,
 }
 
 /// Where to send per-asset requests first.
@@ -324,6 +364,41 @@ async fn read_error_body(response: Response) -> String {
     })
 }
 
+/// Reads a JSON response body.
+///
+/// A body cut off in transfer (Immich restarting, a timeout while it streams) is a connection
+/// failure and worth retrying; only a complete body that is not the expected JSON is a parsing
+/// error.
+async fn read_json<T: DeserializeOwned>(
+    response: Response,
+    subject: Subject,
+) -> Result<T, AnalysisError> {
+    let body = response
+        .bytes()
+        .await
+        .map_err(|err| AnalysisError::ImmichConnectionError {
+            asset_id: match subject {
+                Subject::Asset(asset_id) => Some(asset_id),
+                _ => None,
+            },
+            error: format_error_chain(&err),
+        })?;
+    serde_json::from_slice(&body).map_err(|err| AnalysisError::JsonParsing {
+        subject,
+        error: format_error_chain(&err),
+    })
+}
+
+/// How often one Immich request is sent while Immich answers but the request keeps failing.
+const MAX_ATTEMPTS: u32 = 3;
+
+/// How many Immich outages one request waits out. Bounded, in case the request itself is what
+/// brings Immich down.
+const MAX_OUTAGES_PER_REQUEST: u32 = 3;
+
+/// Longest wait between two attempts, or between two pings during an outage.
+const MAX_RETRY_WAIT: Duration = Duration::from_mins(1);
+
 /// Provider for accessing Immich data via the REST API.
 /// Supports multiple API keys for multi-user setups.
 ///
@@ -348,6 +423,13 @@ pub struct ApiProvider {
     clock_offset_ms: Arc<AtomicI64>,
     /// Whether a large clock difference has been reported (logged once).
     clock_skew_reported: Arc<AtomicBool>,
+    /// First wait of [`Self::retry_transient`]; `None` sends every request once.
+    retry_base: Option<Duration>,
+    /// Whether a ping was ever answered. Until then a failing ping proves no outage (a proxy
+    /// may block that path).
+    ping_seen: Arc<AtomicBool>,
+    /// Whether the current outage has been logged, so waiting requests do not all log it.
+    outage_reported: Arc<AtomicBool>,
 }
 
 /// [`ApiProvider::clock_offset_ms`] before any `Date` header was seen.
@@ -444,7 +526,103 @@ impl ApiProvider {
             key_users,
             clock_offset_ms: Arc::new(AtomicI64::new(NO_CLOCK_READING)),
             clock_skew_reported: Arc::default(),
+            retry_base: None,
+            ping_seen: Arc::default(),
+            outage_reported: Arc::default(),
         })
+    }
+
+    /// Retries transient Immich failures of idempotent requests (reads and description
+    /// updates), first after `base`, and waits while Immich is down.
+    #[must_use]
+    pub const fn with_transient_retries(mut self, base: Duration) -> Self {
+        self.retry_base = Some(base);
+        self
+    }
+
+    /// Runs `request` again after a transient failure, see [`Self::with_transient_retries`].
+    ///
+    /// Without this, an Immich restart in the middle of a library pass fails every remaining
+    /// asset within seconds, and throws away the answers the model has already produced.
+    /// While Immich does not answer pings, this waits for it without using up attempts.
+    async fn retry_transient<T, Fut>(
+        &self,
+        request: impl Fn() -> Fut + Send + Sync,
+    ) -> Result<T, AnalysisError>
+    where
+        Fut: Future<Output = Result<T, AnalysisError>> + Send,
+    {
+        let mut failures = 0_u32;
+        let mut outages = 0_u32;
+        loop {
+            let err = match request().await {
+                Ok(value) => return Ok(value),
+                Err(err) => err,
+            };
+            let Some(base) = self.retry_base.filter(|_| err.is_retryable()) else {
+                return Err(err);
+            };
+            if outages < MAX_OUTAGES_PER_REQUEST
+                && self.ping_seen.load(Ordering::Relaxed)
+                && let Err(ping_error) = self.ping().await
+            {
+                outages = outages.saturating_add(1);
+                self.wait_out_outage(base, &ping_error).await;
+                continue;
+            }
+            failures = failures.saturating_add(1);
+            if failures >= MAX_ATTEMPTS {
+                return Err(err);
+            }
+            debug!("Retrying an Immich request: {}", err.user_message());
+            sleep_with_heartbeat(exponential(base, failures, MAX_RETRY_WAIT)).await;
+        }
+    }
+
+    /// Waits until Immich answers pings again.
+    async fn wait_out_outage(&self, base: Duration, ping_error: &str) {
+        if !self.outage_reported.swap(true, Ordering::Relaxed) {
+            warn!("Immich is not answering ({ping_error}); waiting for it to come back");
+        }
+        let mut checks = 0_u32;
+        loop {
+            checks = checks.saturating_add(1);
+            sleep_with_heartbeat(exponential(base, checks, MAX_RETRY_WAIT)).await;
+            if self.ping().await.is_ok() {
+                if self.outage_reported.swap(false, Ordering::Relaxed) {
+                    info!("Immich is answering again");
+                }
+                return;
+            }
+        }
+    }
+
+    /// Asks `/api/server/ping` with each key until one gets `pong`; the last failure otherwise.
+    async fn ping(&self) -> Result<(), String> {
+        let url = self
+            .endpoint("/api/server/ping")
+            .map_err(|err| err.user_message())?;
+        let mut last_err = String::new();
+        for client in &self.clients {
+            let response = client.get(url.clone()).send().await;
+            mark_activity();
+            if let Ok(resp) = &response {
+                self.observe_server_clock(resp);
+            }
+            match response {
+                Ok(resp) if resp.status().is_success() => {
+                    let body = resp.text().await.unwrap_or_default();
+                    if body.contains("pong") {
+                        self.ping_seen.store(true, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    last_err = format!("unexpected response: {body}");
+                }
+                Ok(resp) => last_err = format!("HTTP {}", resp.status()),
+                Err(err) => last_err = format_error_chain(&err),
+            }
+        }
+        Err(last_err)
     }
 
     /// Records Immich's clock from a response's `Date` header (one-second resolution).
@@ -760,6 +938,7 @@ impl ApiProvider {
                 continue;
             };
             let reply = build(client).send().await;
+            mark_activity();
             if let Ok(response) = &reply {
                 self.observe_server_clock(response);
             }
@@ -827,50 +1006,19 @@ impl ApiProvider {
         timeout_secs: u64,
         retry_interval: u64,
     ) -> Result<(), AnalysisError> {
-        let ping_url = self.endpoint("/api/server/ping")?;
+        self.endpoint("/api/server/ping")?;
 
-        let deadline = if timeout_secs == 0 {
-            None
-        } else {
-            Some(
-                Instant::now()
-                    .checked_add(Duration::from_secs(timeout_secs))
-                    .unwrap_or_else(Instant::now),
-            )
-        };
+        // A limit too large for the clock is as good as none.
+        let deadline = Some(timeout_secs)
+            .filter(|&secs| secs > 0)
+            .and_then(|secs| Instant::now().checked_add(Duration::from_secs(secs)));
         let mut attempt: u64 = 0;
 
         loop {
             attempt = attempt.saturating_add(1);
-            let mut last_err = String::new();
-            let mut success = false;
-
-            for client in &self.clients {
-                let response = client.get(ping_url.clone()).send().await;
-                if let Ok(resp) = &response {
-                    self.observe_server_clock(resp);
-                }
-                match response {
-                    Ok(resp) if resp.status().is_success() => {
-                        let body = resp.text().await.unwrap_or_default();
-                        if body.contains("pong") {
-                            success = true;
-                            break;
-                        }
-                        last_err = format!("unexpected response: {body}");
-                    }
-                    Ok(resp) => {
-                        last_err = format!("HTTP {}", resp.status());
-                    }
-                    Err(err) => {
-                        last_err = format_error_chain(&err);
-                    }
-                }
-            }
-
-            if success {
+            let Err(last_err) = self.ping().await else {
                 return Ok(());
-            }
+            };
 
             if let Some(dl) = deadline
                 && Instant::now() >= dl
@@ -884,7 +1032,9 @@ impl ApiProvider {
             }
 
             info!("Attempt {attempt}, retrying in {retry_interval}s (last error: {last_err})");
-            tokio::time::sleep(Duration::from_secs(retry_interval)).await;
+            // Marks activity: with WAIT_TIMEOUT=0 this can go on for hours, and a health check
+            // that kills the container would only start the wait over.
+            sleep_with_heartbeat(Duration::from_secs(retry_interval)).await;
         }
     }
 
@@ -946,13 +1096,34 @@ impl ApiProvider {
     /// Lists analyzable assets across every key, reporting how many keys failed.
     ///
     /// `since` limits the listing to assets created after that ISO 8601 timestamp. Callers that
-    /// poll incrementally should not advance their cutoff while `failed_keys > 0`, or the failed
-    /// keys' assets from that window are never seen.
+    /// poll incrementally must keep the cutoff of every key in `failed_keys`, or its assets from
+    /// that window are never seen; see [`Self::list_assets_since`].
     ///
     /// # Errors
     /// Returns [`AnalysisError::InvalidConfig`] when the search URL cannot be built, and the
     /// last key's error when every key's listing failed.
     pub async fn list_assets(&self, since: Option<&str>) -> Result<AssetListing, AnalysisError> {
+        self.list_with_cutoffs(since, &HashMap::new()).await
+    }
+
+    /// Lists assets created after `since`, or after a key's own cutoff in `key_cutoffs` (by key
+    /// index) for keys that have to catch up.
+    ///
+    /// # Errors
+    /// Same as [`Self::list_assets`].
+    pub async fn list_assets_since(
+        &self,
+        since: &str,
+        key_cutoffs: &HashMap<usize, String>,
+    ) -> Result<AssetListing, AnalysisError> {
+        self.list_with_cutoffs(Some(since), key_cutoffs).await
+    }
+
+    async fn list_with_cutoffs(
+        &self,
+        since: Option<&str>,
+        key_cutoffs: &HashMap<usize, String>,
+    ) -> Result<AssetListing, AnalysisError> {
         let search_url = self.endpoint("/api/search/metadata")?;
 
         let mut listing = AssetListing::default();
@@ -962,7 +1133,11 @@ impl ApiProvider {
         let mut last_error = None;
 
         for (key, client) in self.clients.iter().enumerate() {
-            match self.list_assets_for_key(client, &search_url, since).await {
+            let key_since = key_cutoffs.get(&key).map(String::as_str).or(since);
+            match self
+                .list_assets_for_key(client, &search_url, key_since)
+                .await
+            {
                 Ok(key_listing) => {
                     pending.extend(
                         key_listing
@@ -1002,13 +1177,19 @@ impl ApiProvider {
                             error = err.user_message()
                         )
                     );
-                    listing.failed_keys = listing.failed_keys.saturating_add(1);
+                    if since.is_none() {
+                        error!(
+                            "The library of Immich key #{} is left out of this run; restart to try again",
+                            self.key_label(key)
+                        );
+                    }
+                    listing.failed_keys.push(key);
                     last_error = Some(err);
                 }
             }
         }
 
-        if listing.failed_keys == self.clients.len()
+        if listing.failed_keys.len() == self.clients.len()
             && let Some(err) = last_error
         {
             return Err(err);
@@ -1029,6 +1210,13 @@ impl ApiProvider {
             }
         }
         listing.pending = pending;
+
+        let unwritable = self.drop_unwritable(&mut listing.assets);
+        if unwritable > 0 && since.is_none() {
+            warn!(
+                "Left out {unwritable} asset(s) of users without an API key here (shared by a partner): only their owner can change the description"
+            );
+        }
 
         Ok(listing)
     }
@@ -1060,40 +1248,27 @@ impl ApiProvider {
                 );
             }
 
-            let response = client
-                .post(search_url.clone())
-                .json(&body)
-                .send()
-                .await
-                .map_err(|err| AnalysisError::ImmichConnectionError {
-                    asset_id: None,
-                    error: format_error_chain(&err),
-                })?;
-            self.observe_server_clock(&response);
-
-            if !response.status().is_success() {
-                let status = response.status();
-                return Err(AnalysisError::HttpError {
-                    status,
-                    subject: Subject::AssetsList,
-                    response: read_error_body(response).await,
-                });
-            }
-
-            let search_result: AssetSearchResponse =
-                response
-                    .json()
-                    .await
-                    .map_err(|err| AnalysisError::JsonParsing {
-                        subject: Subject::AssetsList,
-                        error: format_error_chain(&err),
-                    })?;
+            // The monitor lists again on its next poll anyway; a full listing happens once per
+            // run, so a single failed page must not cost a user's whole library.
+            let search_result = if since.is_none() {
+                self.retry_transient(|| self.search_page(client, search_url, &body))
+                    .await?
+            } else {
+                self.search_page(client, search_url, &body).await?
+            };
 
             if search_result.assets.items.is_empty() {
                 break;
             }
 
-            for item in search_result.assets.items {
+            for entry in search_result.assets.items {
+                let item = match serde_json::from_value::<AssetResponse>(entry) {
+                    Ok(item) => item,
+                    Err(err) => {
+                        warn!("Skipping an asset Immich listed in an unexpected form: {err}");
+                        continue;
+                    }
+                };
                 let Ok(asset_id) = Uuid::parse_str(&item.id) else {
                     // One malformed ID must not hide the rest of the library.
                     warn!("Skipping asset with malformed ID {:?}", item.id);
@@ -1124,6 +1299,65 @@ impl ApiProvider {
             page = page.saturating_add(1);
         }
         Ok(listing)
+    }
+
+    /// Requests one page of `POST /api/search/metadata`.
+    async fn search_page(
+        &self,
+        client: &Client,
+        search_url: &Url,
+        body: &Value,
+    ) -> Result<AssetSearchResponse, AnalysisError> {
+        let response = client
+            .post(search_url.clone())
+            .json(body)
+            .send()
+            .await
+            .map_err(|err| AnalysisError::ImmichConnectionError {
+                asset_id: None,
+                error: format_error_chain(&err),
+            })?;
+        // Listing a large library takes minutes in which nothing else marks activity.
+        mark_activity();
+        self.observe_server_clock(&response);
+        let status = response.status();
+        if !status.is_success() {
+            return Err(AnalysisError::HttpError {
+                status,
+                subject: Subject::AssetsList,
+                response: read_error_body(response).await,
+            });
+        }
+        read_json(response, Subject::AssetsList).await
+    }
+
+    /// The Immich users behind the keys, or `None` unless every key's user is known.
+    fn known_key_owners(&self) -> Option<HashSet<Uuid>> {
+        self.lock_key_users()
+            .iter()
+            .map(|slot| slot.as_ref().map(|user| user.id))
+            .collect()
+    }
+
+    /// Drops assets that no configured key can write: Immich lists partners' assets too, but
+    /// only the owner may change a description. Analyzing them costs a model run each, on every
+    /// start, for a write that is always refused. Returns how many were dropped; none unless
+    /// every key's user is known.
+    fn drop_unwritable(&self, assets: &mut Vec<AssetRef>) -> usize {
+        let Some(owners) = self.known_key_owners() else {
+            return 0;
+        };
+        let listed = assets.len();
+        let routing = self.routing();
+        assets.retain(|asset| {
+            routing
+                .assets
+                .get(&asset.id)
+                .and_then(|route| route.owner)
+                .is_none_or(|owner| owners.contains(&owner))
+        });
+        drop(routing);
+        listed.saturating_sub(assets.len())
     }
 
     /// Merges one key's listing into the routing table and the de-duplicated output.
@@ -1200,18 +1434,20 @@ impl ApiProvider {
             "/api/assets/{asset_id}/thumbnail?size={thumbnail_size}"
         ))?;
 
-        let (_, response) = self
-            .send_for_asset(asset_id, |client| client.get(url.clone()))
-            .await
-            .map_err(|failures| failures.into_error(*asset_id))?;
-
-        response
-            .bytes()
-            .await
-            .map_err(|err| AnalysisError::ImmichConnectionError {
-                asset_id: Some(*asset_id),
-                error: format_error_chain(&err),
-            })
+        self.retry_transient(|| async {
+            let (_, response) = self
+                .send_for_asset(asset_id, |client| client.get(url.clone()))
+                .await
+                .map_err(|failures| failures.into_error(*asset_id))?;
+            response
+                .bytes()
+                .await
+                .map_err(|err| AnalysisError::ImmichConnectionError {
+                    asset_id: Some(*asset_id),
+                    error: format_error_chain(&err),
+                })
+        })
+        .await
     }
 
     /// Updates the description for an asset.
@@ -1242,24 +1478,28 @@ impl ApiProvider {
         let url = self.endpoint(&format!("/api/assets/{asset_id}"))?;
         let body = UpdateRequest { description };
 
-        match self
-            .send_for_asset(asset_id, |client| client.put(url.clone()).json(&body))
-            .await
-        {
-            Ok((key, _)) => {
-                self.learn_writer(asset_id, key);
-                Ok(())
-            }
-            Err(failures) => {
-                if failures.all_not_found() {
-                    warn!(
-                        "No configured Immich key can update asset {asset_id}: its owner has no \
-                         key here (partner/shared access is read-only) or the key lacks asset.update"
-                    );
+        // Repeating the same update is harmless, so one whose answer got lost is sent again.
+        self.retry_transient(|| async {
+            match self
+                .send_for_asset(asset_id, |client| client.put(url.clone()).json(&body))
+                .await
+            {
+                Ok((key, _)) => {
+                    self.learn_writer(asset_id, key);
+                    Ok(())
                 }
-                Err(failures.into_error(*asset_id))
+                Err(failures) => {
+                    if failures.all_not_found() {
+                        warn!(
+                            "No configured Immich key can update asset {asset_id}: its owner has no \
+                             key here (partner/shared access is read-only) or the key lacks asset.update"
+                        );
+                    }
+                    Err(failures.into_error(*asset_id))
+                }
             }
-        }
+        })
+        .await
     }
 
     /// Checks if an asset already has a description via API.
@@ -1324,18 +1564,29 @@ impl ApiProvider {
     ) -> Result<AssetMetadata, AnalysisError> {
         let url = self.endpoint(&format!("/api/assets/{asset_id}"))?;
 
-        let (_, response) = self
-            .send_for_asset(asset_id, |client| client.get(url.clone()))
-            .await
-            .map_err(|failures| failures.into_lookup_error(*asset_id))?;
-
-        response
-            .json()
-            .await
-            .map_err(|err| AnalysisError::JsonParsing {
-                subject: Subject::Asset(*asset_id),
-                error: format_error_chain(&err),
-            })
+        self.retry_transient(|| async {
+            let (_, response) = self
+                .send_for_asset(asset_id, |client| client.get(url.clone()))
+                .await
+                .map_err(|failures| failures.into_lookup_error(*asset_id))?;
+            let metadata: AssetMetadata = read_json(response, Subject::Asset(*asset_id)).await?;
+            // Any JSON object would parse as an asset without a description, which the
+            // overwrite policy reads as "nothing to lose here".
+            let is_requested = metadata
+                .id
+                .as_deref()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                == Some(*asset_id);
+            if is_requested {
+                Ok(metadata)
+            } else {
+                Err(AnalysisError::JsonParsing {
+                    subject: Subject::Asset(*asset_id),
+                    error: "the answer does not describe the requested asset".to_owned(),
+                })
+            }
+        })
+        .await
     }
 
     /// Gets the existing description for an asset, if any.

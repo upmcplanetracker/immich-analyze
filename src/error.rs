@@ -243,7 +243,13 @@ impl AnalysisError {
         match self {
             // Retryable errors
             Self::HttpError { status, .. } => {
-                status.is_server_error() || *status == StatusCode::TOO_MANY_REQUESTS
+                // 408 is how LiteLLM and other proxies report that the server behind them
+                // took too long.
+                status.is_server_error()
+                    || matches!(
+                        *status,
+                        StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+                    )
             }
             Self::AllHostsUnavailable
             | Self::AiRequestTimeout
@@ -264,6 +270,39 @@ impl AnalysisError {
             | Self::ModelNotFound { .. }
             | Self::ProviderRejected { .. }
             | Self::PermanentlyRejected { .. } => false,
+        }
+    }
+
+    /// Whether the asset deserves another try later (monitor retries, batch retry rounds).
+    ///
+    /// Besides [`Self::is_retryable`] errors, that is an unusable answer: models return an empty
+    /// or malformed one now and then, and it says nothing about the asset. Within one analysis
+    /// these are not retried, since that loop can be unlimited.
+    #[must_use]
+    pub fn is_worth_another_try(&self) -> bool {
+        self.is_retryable()
+            || matches!(
+                self,
+                Self::EmptyResponse { .. }
+                    | Self::EmptyFile { .. }
+                    | Self::JsonParsing {
+                        subject: Subject::Asset(_),
+                        ..
+                    }
+            )
+    }
+
+    /// Whether an AI host's error is about that host (wrong key, model not loaded there, not
+    /// answering with JSON) rather than about the image, so another host may still succeed.
+    #[must_use]
+    pub const fn is_host_specific(&self) -> bool {
+        match self {
+            Self::HttpError { status, .. } => matches!(
+                *status,
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+            ),
+            Self::JsonParsing { .. } => true,
+            _ => false,
         }
     }
 

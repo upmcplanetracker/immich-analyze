@@ -92,6 +92,5 @@ use_debug = "warn"
 [profile.release]
 lto = "thin"
 codegen-units = 16
-panic = "abort"
 strip = true
 opt-level = 3

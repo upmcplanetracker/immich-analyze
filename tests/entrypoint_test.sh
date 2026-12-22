@@ -8,7 +8,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 stub_dir="$(mktemp -d)"
 trap 'rm -rf "$stub_dir"' EXIT
 # shellcheck disable=SC2016 # the stub expands these, not this script
-printf '#!/bin/sh\nfor a in "$@"; do printf "ARG:%%s\\n" "$a"; done\n' >"$stub_dir/immich-analyze"
+printf '#!/bin/sh\nfor a in "$@"; do printf "ARG:%%s\\n" "$a"; done\nenv | grep -E "^(IMMICH|LOG)_" | sort | sed "s/^/ENV:/;s/$/|/"\n' >"$stub_dir/immich-analyze"
 chmod +x "$stub_dir/immich-analyze"
 
 failures=0
@@ -44,6 +44,22 @@ expect_output() {
     fi
 }
 
+# expect_unset NAME VAR...: passes each VAR blank and checks that the binary does not see it.
+expect_unset() {
+    local name="$1" out var blanks=()
+    shift
+    for var in "$@"; do blanks+=("$var= "); done
+    out="$(run IMMICH_API_URL=u IMMICH_API_KEY=k "${blanks[@]}")" || true
+    for var in "$@"; do
+        if [[ "$out" == *"ENV:$var="* || "$out" != *"ENV:IMMICH_API_KEY=k|"* ]]; then
+            echo "FAIL $name: $var in: $out"
+            failures=$((failures + 1))
+            return
+        fi
+    done
+    echo "ok   $name"
+}
+
 expect "default mode is combined" "--combined"
 expect "monitor mode" "--monitor" IMMICH_ANALYZE_MODE=monitor
 expect "batch mode has no flag" "" IMMICH_ANALYZE_MODE=batch
@@ -76,6 +92,10 @@ expect_output "bad number stops the container" 1 "IMMICH_ANALYZE_TIMEOUT must be
 expect_output "bad switch stops the container" 1 "IMMICH_ANALYZE_PRESERVE_HUMAN must be true or false" IMMICH_API_URL=u IMMICH_API_KEY=k IMMICH_ANALYZE_PRESERVE_HUMAN=ture
 expect_output "misspelled setting warns" 0 "unknown setting IMMICH_ANALYZE_PRESERVE_HUMANS" IMMICH_API_URL=u IMMICH_API_KEY=k IMMICH_ANALYZE_PRESERVE_HUMANS=true
 expect_output "state dir is read by the binary, not warned about" 0 "--combined" IMMICH_API_URL=u IMMICH_API_KEY=k IMMICH_ANALYZE_STATE_DIR=/state
+expect_output "state dir is trimmed" 0 "ENV:IMMICH_ANALYZE_STATE_DIR=/state|" IMMICH_API_URL=u IMMICH_API_KEY=k IMMICH_ANALYZE_STATE_DIR="/state "$'\r'
+expect_output "AI key is trimmed" 0 "ENV:IMMICH_ANALYZE_API_KEY=sk|" IMMICH_API_URL=u IMMICH_API_KEY=k IMMICH_ANALYZE_API_KEY=sk$'\r'
+expect_unset "blank settings count as unset" LOG_HEARTBEAT_MINUTES IMMICH_ANALYZE_LIMIT_TAGS IMMICH_ANALYZE_IMMICH_TIMEOUT IMMICH_ANALYZE_STATE_DIR
+expect_output "blank key" 1 "must be set" IMMICH_API_URL=u IMMICH_API_KEY=" "
 expect_output "missing credentials" 1 "must be set"
 expect_output "unknown mode" 1 "must be one of" IMMICH_API_URL=u IMMICH_API_KEY=k IMMICH_ANALYZE_MODE=nope
 expect_output "outdated access mode" 1 "outdated" IMMICH_ANALYZE_DATA_ACCESS_MODE=database

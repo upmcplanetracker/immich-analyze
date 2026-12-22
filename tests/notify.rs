@@ -80,7 +80,10 @@ fn each_user_gets_their_own_count_and_the_admin_gets_the_totals() {
 #[test]
 fn nothing_is_sent_when_no_asset_changed() {
     let per_user = BTreeMap::from([(ERIC, counts(0, 2, 4000)), (MELISSA, counts(0, 0, 900))]);
-    assert!(batch_notifications(&per_user, &users(), Some(ERIC), PASS).is_empty());
+    assert_eq!(
+        batch_notifications(&per_user, &users(), Some(ERIC), PASS),
+        Vec::new()
+    );
 }
 
 #[test]

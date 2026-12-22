@@ -41,7 +41,10 @@ fn model_lists_are_read_from_the_interface_specific_field() {
         Interface::OpenRouter.model_names(&openai),
         ["vendor/qwen3-vl"]
     );
-    assert!(Interface::Ollama.model_names(&json!({})).is_empty());
+    assert_eq!(
+        Interface::Ollama.model_names(&json!({})),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -265,9 +268,7 @@ async fn missing_host_configuration_is_reported_instead_of_requested() {
         Err(AnalysisError::AllHostsUnavailable)
     ));
     assert!(matches!(
-        host_manager
-            .check_model_available_and_mark_unavailable_hosts()
-            .await,
+        host_manager.wait_for_model(Duration::from_millis(1)).await,
         Err(AnalysisError::NoHostsConfigured)
     ));
 }

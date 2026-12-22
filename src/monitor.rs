@@ -1,6 +1,8 @@
 use crate::{
     args::ThumbnailSize,
-    asset_processing::{is_skip, outcome_message, skip_if_checkpointed, write_description},
+    asset_processing::{
+        contain_panic, is_skip, outcome_message, skip_if_checkpointed, write_description,
+    },
     config::{MonitorConfig, ProcessingContext},
     error::AnalysisError,
     health::mark_activity,
@@ -109,10 +111,6 @@ pub async fn process_new_asset(
 /// Upper bound for the retry backoff.
 const MAX_RETRY_DELAY: Duration = Duration::from_hours(1);
 
-/// How long monitor mode keeps re-listing a window while some API key's listing fails, before
-/// moving on anyway (so a permanently broken key cannot make every poll list the whole library).
-const MAX_LISTING_LAG: TimeDelta = TimeDelta::hours(1);
-
 /// How long monitor mode waits for Immich to generate the thumbnail of a new upload.
 ///
 /// Long enough for a large backup to work through Immich's thumbnail queue;
@@ -154,7 +152,7 @@ pub struct StartState {
 /// Monitor for new assets by polling the Immich API. Runs until the task is dropped (the
 /// binary stops it on SIGTERM/SIGINT).
 ///
-/// Assets that fail with a retryable error ([`AnalysisError::is_retryable`]) are retried with
+/// Assets that fail for a passing reason ([`AnalysisError::is_worth_another_try`]) are retried with
 /// exponential backoff (poll interval × 2ⁿ, capped at one hour), up to
 /// [`MonitorConfig::monitor_retry_attempts`] times.
 ///
@@ -254,8 +252,8 @@ impl WatermarkSaver {
 }
 
 /// Where a restarted monitor must resume so nothing unfinished is lost: the earliest of the
-/// last complete poll, every upload still waiting for its thumbnail, and the listing cutoff of
-/// every asset queued or waiting for a retry. `None` before the first poll.
+/// last poll, every upload still waiting for its thumbnail, the listing cutoff of every asset
+/// queued or waiting for a retry, and the cutoff of every key whose listing is failing. `None` before the first poll.
 fn resume_point(
     state: &PollState,
     unfinished: &HashMap<Uuid, DateTime<Utc>>,
@@ -267,6 +265,7 @@ fn resume_point(
             .values()
             .map(|pending| pending.since)
             .chain(unfinished.values().copied())
+            .chain(state.lagging.values().copied())
             .fold(last_poll, DateTime::min),
     )
 }
@@ -288,11 +287,14 @@ struct PollState {
     known_assets: HashSet<Uuid>,
     /// `true` until the first poll has set [`Self::last_poll_time`].
     is_first_poll: bool,
-    /// Start of the last poll whose listing was complete.
+    /// Start of the last poll that at least one key answered; see [`Self::lagging`].
     last_poll_time: Option<DateTime<Utc>>,
     /// Uploads listed without a thumbnail. While any is waiting, every listing reaches back to
     /// the oldest one's [`PendingThumbnail::since`], so it is seen once the thumbnail exists.
     pending: HashMap<Uuid, PendingThumbnail>,
+    /// Keys (by index) whose listing is failing, with the cutoff each has to catch up from.
+    /// The other keys move on; a key stays here, however long it takes, until it works again.
+    lagging: HashMap<usize, DateTime<Utc>>,
 }
 
 impl PollState {
@@ -302,6 +304,7 @@ impl PollState {
             is_first_poll: watermark.is_none(),
             last_poll_time: watermark,
             pending: HashMap::new(),
+            lagging: HashMap::new(),
         }
     }
 
@@ -341,7 +344,7 @@ impl PollState {
             .unwrap_or(CLOCK_SLACK);
         let regular = self
             .last_poll_time
-            .unwrap_or(poll_started)
+            .map_or(poll_started, |last| last.min(poll_started))
             .checked_sub_signed(buffer)
             .unwrap_or(poll_started);
         // One second of slack: `createdAfter` is exclusive and timestamps are rounded to ms.
@@ -349,6 +352,37 @@ impl PollState {
             .values()
             .filter_map(|pending| pending.since.checked_sub_signed(TimeDelta::seconds(1)))
             .fold(regular, DateTime::min)
+    }
+
+    /// Records which keys have to catch up after a listing that started from `cutoff`.
+    fn update_lagging(
+        &mut self,
+        failed_keys: &[usize],
+        cutoff: DateTime<Utc>,
+        immich_api_provider: &ApiProvider,
+    ) {
+        self.lagging.retain(|key, _| {
+            let still_failing = failed_keys.contains(key);
+            if !still_failing {
+                info!(
+                    "Immich key #{} lists assets again; caught up on its uploads",
+                    immich_api_provider.key_label(*key)
+                );
+            }
+            still_failing
+        });
+        for &key in failed_keys {
+            self.lagging.entry(key).or_insert_with(|| {
+                warn!(
+                    "Immich key #{} cannot list its assets; its uploads from {} on are picked up once it works again",
+                    immich_api_provider.key_label(key),
+                    cutoff
+                        .with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M:%S %:z")
+                );
+                cutoff
+            });
+        }
     }
 
     /// Updates the waiting list from one listing: assets now listed with a thumbnail leave it,
@@ -449,28 +483,36 @@ fn retry_delay(poll_interval_secs: u32, failures: u32) -> Duration {
 
 async fn handle_api_poll(state: &mut PollState, config: &MonitorConfig, bg_ctx: &BackgroundCtx) {
     // Immich stamps `createdAt` with its own clock, so the window is measured on that clock.
-    let poll_started = bg_ctx.immich_api_provider.server_now();
+    let provisional_start = bg_ctx.immich_api_provider.server_now();
+    let listing_timer = Instant::now();
     // The first poll only sets the watermark. Listing the whole library here would duplicate
     // the batch pass in combined mode, and every later poll filters by `createdAfter` anyway,
     // so pre-existing assets can never show up as "new". Later polls look back two intervals,
     // so uploads from just before startup are still picked up.
     if state.is_first_poll {
         state.is_first_poll = false;
-        state.last_poll_time = Some(poll_started);
+        state.last_poll_time = Some(provisional_start);
         info!(
             "Watching for assets uploaded after {}",
-            poll_started
+            provisional_start
                 .with_timezone(&chrono::Local)
                 .format("%Y-%m-%d %H:%M:%S %:z")
         );
         return;
     }
 
-    let cutoff = state.listing_cutoff(poll_started, config.api_poll_interval);
-    let since_iso = cutoff.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    let cutoff = state.listing_cutoff(provisional_start, config.api_poll_interval);
+    let iso = |time: &DateTime<Utc>| time.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    let key_cutoffs = state
+        .lagging
+        .iter()
+        .map(|(key, since)| (*key, iso(since)))
+        .collect();
+    // Includes every asset this listing can return, whichever key's window it came from.
+    let earliest = state.lagging.values().copied().fold(cutoff, DateTime::min);
     let listing = match bg_ctx
         .immich_api_provider
-        .list_assets(Some(&since_iso))
+        .list_assets_since(&iso(&cutoff), &key_cutoffs)
         .await
     {
         Ok(listing) => listing,
@@ -480,14 +522,27 @@ async fn handle_api_poll(state: &mut PollState, config: &MonitorConfig, bg_ctx: 
         }
     };
 
+    // The start of this poll, now that the listing's own answers have refreshed Immich's clock.
+    // If this container's clock jumped ahead since the last answer (NTP, resume from suspend),
+    // the provisional value lies in the future; kept as the last poll, or saved as the resume
+    // point, it would hide the uploads until then.
+    let refreshed = TimeDelta::from_std(listing_timer.elapsed())
+        .ok()
+        .and_then(|took| {
+            bg_ctx
+                .immich_api_provider
+                .server_now()
+                .checked_sub_signed(took)
+        });
+    let poll_started = refreshed.map_or(provisional_start, |start| start.min(provisional_start));
+
     let mut queued = 0_usize;
     for asset in &listing.assets {
         state.pending.remove(&asset.id);
         if state.known_assets.contains(&asset.id) {
             continue;
         }
-        if spawn_processing(config, bg_ctx, asset.id) {
-            lock(&bg_ctx.unfinished).insert(asset.id, cutoff);
+        if spawn_processing(config, bg_ctx, asset.id, Some(earliest)) {
             state.known_assets.insert(asset.id);
             queued = queued.saturating_add(1);
             debug!(
@@ -514,39 +569,13 @@ async fn handle_api_poll(state: &mut PollState, config: &MonitorConfig, bg_ctx: 
     }
     state.update_pending(
         &listing.pending,
-        listing.failed_keys == 0,
-        cutoff,
+        listing.failed_keys.is_empty(),
+        earliest,
         poll_started,
     );
 
-    // Keep the window open while a key's listing fails, so its new assets are picked up once it
-    // recovers — but not forever.
-    let keep_window = listing.failed_keys > 0
-        && state
-            .last_poll_time
-            .is_some_and(|last| poll_started.signed_duration_since(last) < MAX_LISTING_LAG);
-    if keep_window {
-        warn!(
-            "{} API key(s) failed to list assets; re-checking the same time window on the next poll",
-            listing.failed_keys
-        );
-    } else {
-        if listing.failed_keys > 0 {
-            error!(
-                "{} API key(s) have failed to list assets for over {} hour(s); moving on. Their uploads since {} are not picked up until the next batch or combined run",
-                listing.failed_keys,
-                MAX_LISTING_LAG.num_hours(),
-                state.last_poll_time.map_or_else(
-                    || "startup".to_owned(),
-                    |last| last
-                        .with_timezone(&chrono::Local)
-                        .format("%Y-%m-%d %H:%M:%S %:z")
-                        .to_string()
-                )
-            );
-        }
-        state.last_poll_time = Some(poll_started);
-    }
+    state.update_lagging(&listing.failed_keys, cutoff, &bg_ctx.immich_api_provider);
+    state.last_poll_time = Some(poll_started);
 }
 
 /// Starts processing tasks for every retry that is due.
@@ -558,7 +587,7 @@ fn spawn_due_retries(config: &MonitorConfig, bg_ctx: &BackgroundCtx) {
         .map(|(asset_id, state)| (*asset_id, state.failures))
         .collect();
     for (asset_id, failures) in due {
-        if spawn_processing(config, bg_ctx, asset_id) {
+        if spawn_processing(config, bg_ctx, asset_id, None) {
             info!(
                 "{}",
                 rust_i18n::t!(
@@ -579,10 +608,22 @@ fn spawn_due_retries(config: &MonitorConfig, bg_ctx: &BackgroundCtx) {
 /// asset is added to the progress total here, before the task can finish, so the count never
 /// runs ahead of the total.
 ///
+/// `cutoff` is the listing cutoff that found a new asset, `None` for a retry.
+///
 /// Returns `false` (and does nothing) if the asset is already being processed or queued.
-fn spawn_processing(config: &MonitorConfig, bg_ctx: &BackgroundCtx, asset_id: Uuid) -> bool {
+fn spawn_processing(
+    config: &MonitorConfig,
+    bg_ctx: &BackgroundCtx,
+    asset_id: Uuid,
+    cutoff: Option<DateTime<Utc>>,
+) -> bool {
     if !lock(&bg_ctx.processing_assets).insert(asset_id) {
         return false;
+    }
+    // Before the task starts: one that finished first would leave the entry behind for good, and
+    // the saved resume point would never move past it.
+    if let Some(since) = cutoff {
+        lock(&bg_ctx.unfinished).insert(asset_id, since);
     }
 
     let owner = bg_ctx.immich_api_provider.asset_owner_label(&asset_id);
@@ -594,8 +635,11 @@ fn spawn_processing(config: &MonitorConfig, bg_ctx: &BackgroundCtx, asset_id: Uu
         let _permit = task_ctx.slots.acquire(Lane::Monitor).await;
         // Started after the slot is acquired, so queueing time is not counted.
         let started = std::time::Instant::now();
-        let result = process_monitored_asset(&task_config, &task_ctx, asset_id).await;
-        lock(&task_ctx.processing_assets).remove(&asset_id);
+        let result = contain_panic(
+            asset_id,
+            process_monitored_asset(&task_config, &task_ctx, asset_id),
+        )
+        .await;
         let message = outcome_message(
             &task_ctx.immich_api_provider.asset_label(&asset_id),
             result.as_ref().err(),
@@ -615,6 +659,9 @@ fn spawn_processing(config: &MonitorConfig, bg_ctx: &BackgroundCtx, asset_id: Uu
             chrono::Local::now(),
         );
         record_outcome(&task_config, &task_ctx, asset_id, result);
+        // Only now: until its outcome is recorded, a retried asset still looks due, and the poll
+        // loop would start it a second time.
+        lock(&task_ctx.processing_assets).remove(&asset_id);
         for line in caught_up.into_iter().flatten() {
             info!("{line}");
         }
@@ -662,7 +709,7 @@ fn record_outcome(
         Err(err) => err,
     };
 
-    if !err.is_retryable() || config.monitor_retry_attempts == 0 {
+    if !err.is_worth_another_try() || config.monitor_retry_attempts == 0 {
         retries.remove(&asset_id);
         drop(retries);
         lock(&bg_ctx.unfinished).remove(&asset_id);
@@ -821,6 +868,125 @@ mod tests {
         assert!(requests.is_empty(), "no Immich listing on the first poll");
     }
 
+    /// The container's clock jumps an hour ahead between two polls, so the offset learned from the
+    /// last answer is stale. The poll must not be remembered as having run in the future, which
+    /// would hide the uploads of the next hour if the following listings fail or it restarts.
+    #[tokio::test]
+    async fn a_clock_step_does_not_move_the_watermark_into_the_future() {
+        let immich = MockServer::start().await;
+        let http_date = |time: DateTime<Utc>| time.to_rfc2822().replace("+0000", "GMT");
+        let start = Utc::now();
+        Mock::given(path("/api/server/ping"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("pong")
+                    .insert_header("Date", http_date(start + TimeDelta::hours(1))),
+            )
+            .mount(&immich)
+            .await;
+        Mock::given(path("/api/search/metadata"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "assets": { "items": [] } }))
+                    .insert_header("Date", http_date(start)),
+            )
+            .mount(&immich)
+            .await;
+        let bg_ctx = background(&immich, 1);
+        let api = &bg_ctx.immich_api_provider;
+        api.wait_until_ready(5, 1).await.expect("ping answers");
+        assert!(api.server_now() > start + TimeDelta::minutes(50));
+
+        let mut state = PollState::new(HashSet::new(), Some(start));
+        handle_api_poll(&mut state, &monitor_config(1), &bg_ctx).await;
+
+        let polled = state.last_poll_time.expect("the poll succeeded");
+        assert!(polled < start + TimeDelta::minutes(1), "got {polled}");
+    }
+
+    /// One user's key fails for hours while the other works: the working key's window moves on,
+    /// and the failing key's uploads from the whole time are found once it recovers.
+    #[tokio::test]
+    async fn a_failing_key_catches_up_without_holding_the_others_back() {
+        let immich = MockServer::start().await;
+        let route = || Mock::given(path("/api/search/metadata"));
+        let empty = serde_json::json!({ "assets": { "items": [] } });
+        route()
+            .and(wiremock::matchers::header("x-api-key", "good"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&empty))
+            .mount(&immich)
+            .await;
+        route()
+            .and(wiremock::matchers::header("x-api-key", "bad"))
+            .respond_with(ResponseTemplate::new(401))
+            .up_to_n_times(2)
+            .mount(&immich)
+            .await;
+        let upload = Uuid::from_u128(5);
+        route()
+            .and(wiremock::matchers::header("x-api-key", "bad"))
+            .respond_with(search_page(upload, Some("hash"), &Utc::now().to_rfc3339()))
+            .mount(&immich)
+            .await;
+        let mut bg_ctx = background(&immich, 1);
+        bg_ctx.immich_api_provider = Arc::new(
+            ApiProvider::new(&immich.uri(), &["good".to_owned(), "bad".to_owned()])
+                .expect("valid provider"),
+        );
+        let config = monitor_config(1);
+        let failing_since = Utc::now() - TimeDelta::hours(5);
+        let mut state = PollState::new(HashSet::new(), Some(failing_since));
+
+        for _ in 0..2_u32 {
+            handle_api_poll(&mut state, &config, &bg_ctx).await;
+            let resume = resume_point(&state, &HashMap::new()).expect("polled");
+            assert!(resume <= failing_since, "a restart must not skip the gap");
+        }
+        assert!(state.lagging.contains_key(&1));
+        handle_api_poll(&mut state, &config, &bg_ctx).await;
+        assert!(state.known_assets.contains(&upload));
+        assert!(!state.lagging.contains_key(&1));
+
+        let requests = immich.received_requests().await.expect("recorded");
+        let cutoffs = |key: &str| -> Vec<DateTime<Utc>> {
+            requests
+                .iter()
+                .filter(|request| {
+                    request.url.path() == "/api/search/metadata"
+                        && request
+                            .headers
+                            .get("x-api-key")
+                            .is_some_and(|sent| sent == key)
+                })
+                .map(created_after)
+                .collect()
+        };
+        assert!(cutoffs("bad").iter().all(|since| *since < failing_since));
+        let last_good = *cutoffs("good").last().expect("listed");
+        assert!(last_good > failing_since + TimeDelta::hours(4));
+    }
+
+    /// An empty answer from the model is retried later instead of losing the upload.
+    #[tokio::test]
+    async fn unusable_answers_are_scheduled_for_a_retry() {
+        let immich = MockServer::start().await;
+        let bg_ctx = background(&immich, 1);
+        let config = MonitorConfig {
+            monitor_retry_attempts: 1,
+            ..monitor_config(1)
+        };
+        let asset_id = Uuid::from_u128(3);
+        lock(&bg_ctx.unfinished).insert(asset_id, Utc::now());
+        let empty = || Err(AnalysisError::EmptyResponse { asset_id });
+
+        record_outcome(&config, &bg_ctx, asset_id, empty());
+        assert!(lock(&bg_ctx.retries).contains_key(&asset_id));
+        assert!(lock(&bg_ctx.unfinished).contains_key(&asset_id));
+
+        record_outcome(&config, &bg_ctx, asset_id, empty());
+        assert!(lock(&bg_ctx.retries).is_empty(), "gave up after one retry");
+    }
+
     /// An upload listed before its thumbnail exists is remembered, the next listing reaches back
     /// to its upload time even though the regular window has moved on, and it is queued once
     /// the thumbnail shows up.
@@ -955,27 +1121,20 @@ mod tests {
         let mut saver = WatermarkSaver::new(Arc::clone(&state_dir));
         let now = Utc::now();
 
+        let load = || state_dir.load_watermark().expect("readable");
         saver.maybe_save(Some(now));
-        assert_eq!(
-            state_dir.load_watermark(),
-            Some(now),
-            "the first point is saved"
-        );
+        assert_eq!(load(), Some(now), "the first point is saved");
 
         saver.maybe_save(Some(now + TimeDelta::seconds(10)));
         assert_eq!(
-            state_dir.load_watermark(),
+            load(),
             Some(now),
             "moving forward waits for the save interval"
         );
 
         let earlier = now - TimeDelta::minutes(1);
         saver.maybe_save(Some(earlier));
-        assert_eq!(
-            state_dir.load_watermark(),
-            Some(earlier),
-            "moving back is saved at once"
-        );
+        assert_eq!(load(), Some(earlier), "moving back is saved at once");
     }
 
     #[test]
@@ -1044,6 +1203,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path(format!("/api/assets/{asset}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": asset,
                 "exifInfo": { "description": "Written by a person" }
             })))
             .mount(&immich)
@@ -1097,7 +1257,12 @@ mod tests {
         let bg_ctx = background(&immich, config.max_concurrent);
 
         for id in 1..=6_u128 {
-            assert!(spawn_processing(&config, &bg_ctx, Uuid::from_u128(id)));
+            assert!(spawn_processing(
+                &config,
+                &bg_ctx,
+                Uuid::from_u128(id),
+                None
+            ));
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
 

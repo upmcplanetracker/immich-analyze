@@ -2,7 +2,7 @@ use crate::{
     args::{OverwritePolicy, ThumbnailSize},
     config::ProcessingContext,
     error::AnalysisError,
-    health::mark_activity,
+    health::{mark_activity, sleep_with_heartbeat},
     host_manager::{HostManager, ImageAnalysisResult},
     immich_api::{ApiProvider, AssetRef},
     progress::{Indicator, format_duration},
@@ -14,10 +14,14 @@ use crate::{
     },
 };
 use bytes::Bytes;
-use futures::stream::{self, StreamExt as _};
+use futures::{
+    FutureExt as _,
+    stream::{self, StreamExt as _},
+};
 use log::{debug, info, warn};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
+    panic::AssertUnwindSafe,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -287,11 +291,14 @@ pub async fn process_assets_concurrently_with_slots(
             .with_tag_limit(args.limit_tags)
             .with_checkpoint(pass_checkpoint);
 
-            let result = process_asset_with_existing_check(
-                &ctx,
+            let result = contain_panic(
                 asset_id,
-                args.thumbnail_size,
-                &progress_clone,
+                process_asset_with_existing_check(
+                    &ctx,
+                    asset_id,
+                    args.thumbnail_size,
+                    &progress_clone,
+                ),
             )
             .await;
             let message = outcome_message(
@@ -316,6 +323,95 @@ pub async fn process_assets_concurrently_with_slots(
     .buffer_unordered(args.max_concurrent.max(1))
     .collect::<Vec<_>>()
     .await
+}
+
+/// Turns a panic while processing `asset_id` into a failure of that asset.
+///
+/// An image decoder can trip over a damaged file. Letting that end the process would hit the same
+/// asset again after the restart, and never get past it.
+///
+/// # Errors
+/// The error of `work`, or [`AnalysisError::ProcessingError`] when it panicked.
+pub async fn contain_panic<T>(
+    asset_id: Uuid,
+    work: impl Future<Output = Result<T, AnalysisError>>,
+) -> Result<T, AnalysisError> {
+    AssertUnwindSafe(work)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| {
+            Err(AnalysisError::ProcessingError {
+                asset_id,
+                error: "internal error (panic) while processing this asset".to_owned(),
+            })
+        })
+}
+
+/// Waits before each extra round of a batch pass, see [`process_assets_with_retry_rounds`].
+pub const BATCH_RETRY_WAITS: [Duration; 3] = [
+    Duration::from_mins(1),
+    Duration::from_mins(5),
+    Duration::from_mins(15),
+];
+
+/// Runs a whole batch pass: every asset once, then up to `waits.len()` more rounds over those
+/// that failed for a passing reason ([`AnalysisError::is_worth_another_try`]).
+///
+/// In combined mode the pass runs once per container start, so an asset left behind here would
+/// stay without a description until the next restart, however long that takes.
+///
+/// Returns the last result of every asset.
+pub async fn process_assets_with_retry_rounds(
+    assets: Vec<AssetRef>,
+    immich_api_provider: &ApiProvider,
+    args: &crate::args::Args,
+    host_manager: Arc<HostManager>,
+    slots: Option<Arc<Slots>>,
+    checkpoint: Option<Arc<Checkpoint>>,
+    waits: &[Duration],
+) -> Vec<(String, Result<ImageAnalysisResult, AnalysisError>)> {
+    let run_round = |round_assets: Vec<AssetRef>| {
+        let progress = Arc::new(Mutex::new(Indicator::new(
+            round_assets.len() as u64,
+            &rust_i18n::t!("progress.processing_complete"),
+        )));
+        process_assets_concurrently_with_slots(
+            round_assets,
+            immich_api_provider,
+            args,
+            progress,
+            Arc::clone(&host_manager),
+            slots.clone(),
+            checkpoint.clone(),
+        )
+    };
+
+    let mut results = run_round(assets).await;
+    for wait in waits {
+        let failed: Vec<AssetRef> = results
+            .iter()
+            .filter(|(_, result)| {
+                result
+                    .as_ref()
+                    .is_err_and(AnalysisError::is_worth_another_try)
+            })
+            .filter_map(|(asset_id, _)| Uuid::parse_str(asset_id).ok())
+            .map(|id| AssetRef { id })
+            .collect();
+        if failed.is_empty() {
+            break;
+        }
+        warn!(
+            "{} asset(s) failed for a reason that may pass; trying them again in {}",
+            failed.len(),
+            format_duration(*wait)
+        );
+        sleep_with_heartbeat(*wait).await;
+        let again: HashSet<String> = failed.iter().map(|asset| asset.id.to_string()).collect();
+        results.retain(|(asset_id, _)| !again.contains(asset_id));
+        results.extend(run_round(failed).await);
+    }
+    results
 }
 
 /// Outcome counts for one Immich key (or the whole run).
