@@ -455,25 +455,23 @@ impl MonitorBurst {
     fn schedule(&self, wall: DateTime<Local>) -> String {
         const STAMP: &str = "%Y-%m-%d %H:%M:%S";
         let every = format_duration(Duration::from_secs(u64::from(self.poll_interval_secs)));
-        let next_check = self
-            .next_check
-            .map(|next| {
-                // Rounded up, and zero while an overrunning poll is still in flight.
-                let millis = next.signed_duration_since(wall).num_milliseconds();
-                let secs = u64::try_from(millis).unwrap_or(0).div_ceil(1000);
-                format!(
-                    ", next check in {} at {}",
-                    format_duration(Duration::from_secs(secs)),
-                    next.format(STAMP)
-                )
-            })
-            .unwrap_or_default();
+        let next_check = self.next_check.map_or_else(String::new, |next| {
+            // Rounded up, and zero while an overrunning poll is still in flight.
+            let millis = next.signed_duration_since(wall).num_milliseconds();
+            let secs = u64::try_from(millis).unwrap_or(0).div_ceil(1000);
+            format!(
+                ", next check in {} at {}",
+                format_duration(Duration::from_secs(secs)),
+                next.format(STAMP)
+            )
+        });
         let next_log_update = self
             .heartbeat_after
             .and_then(|after| TimeDelta::from_std(after).ok())
             .and_then(|quiet| wall.checked_add_signed(quiet))
-            .map(|update| format!("; next log update by {}", update.format(STAMP)))
-            .unwrap_or_default();
+            .map_or_else(String::new, |update| {
+                format!("; next log update by {}", update.format(STAMP))
+            });
         format!("checking every {every}{next_check}{next_log_update}")
     }
 }
