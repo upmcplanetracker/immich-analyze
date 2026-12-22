@@ -1,0 +1,85 @@
+name: CI
+
+# Checks every pull request (Dependabot's included) and every push to main.
+# Nothing is published here; see docker.yml for releases.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Format, lint, test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # The compiler of the release image, so a Dependabot bump of the Dockerfile is linted and
+      # tested with the new version, and a new Rust release never breaks CI on its own.
+      - name: Install the Rust version used by the Dockerfile
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^FROM rust:\([0-9.]*\).*/\1/p' Dockerfile)"
+          test -n "${version}"
+          rustup toolchain install "${version}" --profile minimal --component clippy,rustfmt
+          rustup default "${version}"
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -Dwarnings
+
+      - name: Tests
+        run: cargo test --locked
+
+  scripts:
+    name: Entry point script
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: ShellCheck
+        run: shellcheck entrypoint.sh tests/entrypoint_test.sh
+
+      - name: Entry point tests
+        run: tests/entrypoint_test.sh
+
+  image:
+    name: Image builds and starts
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build (linux/amd64, not pushed)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: immich-analyze:ci
+          cache-from: type=gha,scope=ci
+          cache-to: type=gha,mode=max,scope=ci
+
+      - name: Run the binary
+        run: docker run --rm --entrypoint immich-analyze immich-analyze:ci --version
