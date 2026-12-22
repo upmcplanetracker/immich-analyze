@@ -89,5 +89,5 @@ fn a_short_list_is_shown_in_full() {
     let results: Results = vec![failed(1), failed(2), skipped(3)];
     let listing = results_listing(&results, false);
     assert_eq!(listing.info.len(), 3, "two failures and the skip note");
-    assert!(listing.debug.is_empty());
+    assert_eq!(listing.debug, Vec::<String>::new());
 }
