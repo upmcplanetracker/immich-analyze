@@ -135,7 +135,7 @@ async fn asset_is_missing_only_when_every_key_says_so() {
         "GET",
         ASSET_TWO,
         KEY_TWO,
-        ResponseTemplate::new(404),
+        ResponseTemplate::new(404).set_body_json(json!({ "message": "Asset not found" })),
         None,
     )
     .await;

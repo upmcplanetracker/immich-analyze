@@ -295,6 +295,33 @@ fn failure_for(status: StatusCode, retry_after: Option<Duration>) -> Failure {
     }
 }
 
+/// The final error of an analysis: one that is about the hosts becomes
+/// [`AnalysisError::HostRefused`], so that the asset gets another try later.
+fn refused_by_hosts(error: AnalysisError) -> AnalysisError {
+    match error {
+        AnalysisError::HttpError {
+            status,
+            subject: Subject::Asset(asset_id),
+            response,
+        } if matches!(
+            status,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ) =>
+        {
+            AnalysisError::HostRefused {
+                status,
+                asset_id,
+                message: response,
+            }
+        }
+        other => other,
+    }
+}
+
+/// With unlimited retries, how many failed sweeps over the hosts pass between two checks of
+/// whether they answer anything at all, see [`HostManager::works_without_this_image`].
+const SWEEPS_PER_HOST_CHECK: u32 = 5;
+
 /// Longest wait between two startup model checks.
 const MAX_MODEL_CHECK_WAIT: Duration = Duration::from_mins(1);
 
@@ -773,6 +800,17 @@ impl HostManager {
             if let Some(last_err) = &last_error
                 && !last_err.is_retryable()
             {
+                return Err(refused_by_hosts(last_err.clone()));
+            }
+
+            if self.max_retries.is_none()
+                && attempt.checked_rem(SWEEPS_PER_HOST_CHECK) == Some(0)
+                && let Some(last_err) = &last_error
+                && self.works_without_this_image(last_err).await
+            {
+                warn!(
+                    "Setting {asset_id} aside after {attempt} attempts: the AI host answers other requests, but not this image ({last_err})"
+                );
                 return Err(last_err.clone());
             }
 
@@ -793,6 +831,34 @@ impl HostManager {
                 return Err(last_error.unwrap_or(AnalysisError::AllHostsUnavailable));
             }
         }
+    }
+
+    /// Whether a host answers a short text request although the analysis keeps failing with
+    /// `error`, which then is about the image: some make a model server crash or time out every
+    /// time. Unlimited retries are meant for outages; spent on such an image, they would hold a
+    /// slot forever, and with `--max-concurrent 1` the whole library with it.
+    ///
+    /// A host that answers starts over with a closed circuit breaker. A rate limit is no reason
+    /// to check: it says nothing about the image.
+    async fn works_without_this_image(&self, error: &AnalysisError) -> bool {
+        if matches!(
+            error,
+            AnalysisError::HttpError { status, .. } if *status == StatusCode::TOO_MANY_REQUESTS
+        ) {
+            return false;
+        }
+        for host in &self.hosts {
+            if self.is_permanently_unavailable(host) {
+                continue;
+            }
+            let check = self.test_completion(host).await;
+            mark_activity();
+            if matches!(check, HostCheck::Present) {
+                self.breakers.close(host);
+                return true;
+            }
+        }
+        false
     }
 
     /// Verifies that at least one host serves the configured model.
@@ -960,7 +1026,18 @@ impl HostManager {
         }
 
         match request.send().await {
-            Ok(response) if response.status().is_success() => HostCheck::Present,
+            Ok(response) if response.status().is_success() => {
+                // A proxy may report the failure of the model behind it inside a 200.
+                let body = response.json::<Value>().await.unwrap_or_default();
+                match self.interface.error_in_body(&body) {
+                    None => HostCheck::Present,
+                    Some((status, message)) => HostCheck::Failed(AnalysisError::HttpError {
+                        status: status.unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+                        subject: Subject::TestCompletion,
+                        response: message,
+                    }),
+                }
+            }
             Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => {
                 HostCheck::Missing { closest: None }
             }

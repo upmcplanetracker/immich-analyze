@@ -10,7 +10,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use log::{debug, error, info, warn};
 use reqwest::{
     Client, RequestBuilder, Response, StatusCode,
-    header::{DATE, HeaderValue},
+    header::{CONTENT_TYPE, DATE, HeaderValue},
 };
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::Value;
@@ -55,6 +55,22 @@ where
         .collect())
 }
 
+/// Reads a text field that Immich may send as `null` (names, from Immich 4) as an empty string.
+fn null_as_empty<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Tells a field that is there but `null` (`Some(Value::Null)`) from one that is missing.
+fn present<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
 /// Reference to an asset with minimal metadata needed for processing.
 #[derive(Debug, Clone)]
 pub struct AssetRef {
@@ -74,6 +90,9 @@ pub struct AssetResponse {
     pub exif_info: Option<ExifInfo>,
     #[serde(default)]
     pub thumbhash: Option<String>,
+    /// `timeline`, `archive`, `hidden` or `locked` (absent on older servers).
+    #[serde(default, deserialize_with = "lenient")]
+    pub visibility: Option<String>,
     /// When the asset was uploaded to Immich (Immich ≥ 1.142; absent on older servers).
     #[serde(default, deserialize_with = "lenient")]
     pub created_at: Option<String>,
@@ -206,6 +225,51 @@ struct AssetSearchResult {
     items: Vec<Value>,
     #[serde(default)]
     next_page: Option<Value>,
+    /// Missing before Immich 3.2, which introduced cursors; `null` on the last page.
+    #[serde(default, deserialize_with = "present")]
+    next_cursor: Option<Value>,
+}
+
+/// Where the next page of a listing starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PagePosition {
+    /// Page number, the only way before Immich 3.2. The server skips `(page - 1) * size` assets,
+    /// so assets deleted while the listing runs move others onto a page already read.
+    Number(usize),
+    /// After the asset the cursor stands for (`None`: from the start), unaffected by deletions.
+    Cursor(Option<String>),
+}
+
+impl PagePosition {
+    /// The body of the `POST /api/search/metadata` request for this page.
+    ///
+    /// The two ways cannot be mixed: with a cursor, Immich takes conditions only in `filter`.
+    /// That form lists trashed assets too unless told otherwise.
+    fn search_body(&self, since: Option<&str>) -> Value {
+        let mut body = serde_json::json!({ "size": ApiProvider::PAGE_SIZE, "withExif": true });
+        let Some(fields) = body.as_object_mut() else {
+            return body;
+        };
+        match self {
+            Self::Number(page) => {
+                fields.insert("page".to_owned(), (*page).into());
+                if let Some(cutoff) = since {
+                    fields.insert("createdAfter".to_owned(), cutoff.into());
+                }
+            }
+            Self::Cursor(cursor) => {
+                let mut filter = serde_json::json!({ "trashedAt": { "eq": null } });
+                if let (Some(cutoff), Some(conditions)) = (since, filter.as_object_mut()) {
+                    conditions.insert("createdAt".to_owned(), serde_json::json!({ "gte": cutoff }));
+                }
+                fields.insert("filter".to_owned(), filter);
+                if let Some(token) = cursor {
+                    fields.insert("cursor".to_owned(), token.as_str().into());
+                }
+            }
+        }
+        body
+    }
 }
 
 /// Where to send per-asset requests first.
@@ -311,11 +375,60 @@ struct KeyListing {
     pending: Vec<PendingAsset>,
 }
 
-/// Immich's "not found" answers: a plain 404, or the 400 its access checks return for an asset
-/// the key cannot see (`Not found or no asset.read access`).
+/// Immich's "not found" answers: the 400 its access checks return for an asset the key cannot
+/// see (`Not found or no asset.read access`), or a 404 about the asset.
 fn is_not_found(status: StatusCode, body: &str) -> bool {
-    status == StatusCode::NOT_FOUND
+    (status == StatusCode::NOT_FOUND && !is_unserved(status, body))
         || (status == StatusCode::BAD_REQUEST && body.contains("Not found"))
+}
+
+/// Whether a 404 says that nothing serves Immich's API right now, rather than that an asset is
+/// gone.
+///
+/// In maintenance mode Immich answers `Cannot GET /api/assets/…` for every asset while its ping
+/// still works, and a reverse proxy answers with a page of its own while the container is down.
+/// Taken for "not found", either would skip the rest of the library without a word.
+fn is_unserved(status: StatusCode, body: &str) -> bool {
+    status == StatusCode::NOT_FOUND
+        && serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|json| Some(json.get("message")?.as_str()?.to_owned()))
+            .is_none_or(|message| message.starts_with("Cannot "))
+}
+
+/// Whether the answer is a web page. Immich's API never sends one; a login page or an error
+/// page of a proxy in front of it can come with status 200.
+fn is_web_page(response: &Response) -> bool {
+    response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|content_type| content_type.starts_with("text/html"))
+}
+
+/// The failure for an answer that did not come from Immich's API: like a failed connection, it
+/// says nothing about the asset and may pass.
+fn not_immich(asset_id: Option<Uuid>, status: StatusCode, body: &str) -> AnalysisError {
+    AnalysisError::ImmichConnectionError {
+        asset_id,
+        error: format!(
+            "Immich's API is not being served (HTTP {status}: {})",
+            excerpt(body)
+        ),
+    }
+}
+
+/// The start of an answer, for log lines; error pages can be long.
+fn excerpt(body: &str) -> String {
+    const LIMIT: usize = 200;
+    let text = body.trim();
+    if text.is_empty() {
+        return "empty answer".to_owned();
+    }
+    text.char_indices().nth(LIMIT).map_or_else(
+        || text.to_owned(),
+        |(end, _)| format!("{}…", text.get(..end).unwrap_or_default()),
+    )
 }
 
 /// Response of `GET /api/users/me` (only the field used for log labels).
@@ -324,11 +437,20 @@ fn is_not_found(status: StatusCode, body: &str) -> bool {
 struct MyUser {
     #[serde(default)]
     id: Option<Uuid>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     name: String,
     #[serde(default)]
     is_admin: bool,
 }
+
+/// Response of `GET /api/api-keys/me` (only the field used).
+#[derive(Debug, Deserialize)]
+struct MyApiKey {
+    permissions: Vec<String>,
+}
+
+/// Permissions without which a key's assets cannot be described.
+const REQUIRED_PERMISSIONS: [&str; 3] = ["asset.read", "asset.view", "asset.update"];
 
 /// The Immich user behind one API key, from `GET /api/users/me`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -373,6 +495,10 @@ async fn read_json<T: DeserializeOwned>(
     response: Response,
     subject: Subject,
 ) -> Result<T, AnalysisError> {
+    if is_web_page(&response) {
+        let status = response.status();
+        return Err(not_immich(None, status, &read_error_body(response).await));
+    }
     let body = response
         .bytes()
         .await
@@ -430,6 +556,11 @@ pub struct ApiProvider {
     ping_seen: Arc<AtomicBool>,
     /// Whether the current outage has been logged, so waiting requests do not all log it.
     outage_reported: Arc<AtomicBool>,
+    /// Whether Immich lists by cursor (3.2 or newer), learned from its first listing.
+    lists_by_cursor: Arc<AtomicBool>,
+    /// Keys (by index) that lack a permission in [`REQUIRED_PERMISSIONS`], filled by
+    /// [`Self::check_key_permissions`]. Their assets are left out of every listing.
+    unusable_keys: Arc<Mutex<HashSet<usize>>>,
 }
 
 /// [`ApiProvider::clock_offset_ms`] before any `Date` header was seen.
@@ -465,7 +596,7 @@ impl ApiProvider {
     ///
     /// # Arguments
     /// * `base_url` - Base URL of the Immich server. A path prefix (`https://host/immich`) is
-    ///   kept: endpoints are resolved below it.
+    ///   kept: endpoints are resolved below it. A trailing `/api` is ignored.
     /// * `api_keys` - List of API keys for authentication (created in Immich web UI)
     /// * `timeout` - Timeout for each Immich request, including the thumbnail download
     ///
@@ -478,10 +609,20 @@ impl ApiProvider {
         api_keys: &[String],
         timeout: Duration,
     ) -> Result<Self, AnalysisError> {
-        let mut base_url =
-            Url::parse(base_url_str).map_err(|err| AnalysisError::InvalidConfig {
-                error: format_error_chain(&err),
+        // `immich-server:2283` parses too, as a URL with the scheme `immich-server`.
+        let mut base_url = Url::parse(base_url_str.trim())
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .ok_or_else(|| AnalysisError::InvalidConfig {
+                error: format!(
+                    "The Immich address {base_url_str:?} is not a URL starting with http:// or https://"
+                ),
             })?;
+        // Immich's own tools take the address with `/api`; here every endpoint adds it.
+        if let Some(root) = base_url.path().trim_end_matches('/').strip_suffix("/api") {
+            let without_api = format!("{root}/");
+            base_url.set_path(&without_api);
+        }
         // `Url::join` replaces the last path segment unless the base ends with `/`, which
         // would turn `https://host/immich` + `api/...` into `https://host/api/...`.
         if !base_url.path().ends_with('/') {
@@ -529,6 +670,8 @@ impl ApiProvider {
             retry_base: None,
             ping_seen: Arc::default(),
             outage_reported: Arc::default(),
+            lists_by_cursor: Arc::default(),
+            unusable_keys: Arc::default(),
         })
     }
 
@@ -598,6 +741,7 @@ impl ApiProvider {
     }
 
     /// Asks `/api/server/ping` with each key until one gets `pong`; the last failure otherwise.
+    /// Immich in maintenance mode counts as not answering: it only serves the ping.
     async fn ping(&self) -> Result<(), String> {
         let url = self
             .endpoint("/api/server/ping")
@@ -614,15 +758,34 @@ impl ApiProvider {
                     let body = resp.text().await.unwrap_or_default();
                     if body.contains("pong") {
                         self.ping_seen.store(true, Ordering::Relaxed);
+                        if self.in_maintenance_mode(client).await {
+                            return Err("Immich is in maintenance mode".to_owned());
+                        }
                         return Ok(());
                     }
-                    last_err = format!("unexpected response: {body}");
+                    last_err = format!("unexpected response: {}", excerpt(&body));
                 }
                 Ok(resp) => last_err = format!("HTTP {}", resp.status()),
                 Err(err) => last_err = format_error_chain(&err),
             }
         }
         Err(last_err)
+    }
+
+    /// Whether `GET /api/server/config` reports maintenance mode. `false` when it cannot be read
+    /// (older servers do not have the field).
+    async fn in_maintenance_mode(&self, client: &Client) -> bool {
+        let Ok(url) = self.endpoint("/api/server/config") else {
+            return false;
+        };
+        let reply = client.get(url).send().await;
+        mark_activity();
+        let Ok(response) = reply else {
+            return false;
+        };
+        response.json::<Value>().await.is_ok_and(|config| {
+            config.get("maintenanceMode").and_then(Value::as_bool) == Some(true)
+        })
     }
 
     /// Records Immich's clock from a response's `Date` header (one-second resolution).
@@ -727,6 +890,64 @@ impl ApiProvider {
             || asset_id.to_string(),
             |owner| format!("[{owner}] {asset_id}"),
         )
+    }
+
+    /// Asks Immich for the permissions of every key (`GET /api/api-keys/me`, which itself needs
+    /// none) and leaves keys that cannot describe their assets out of the run.
+    ///
+    /// Without `asset.update`, every asset would be analyzed only for the result to be refused,
+    /// again on every start. A key whose permissions cannot be read counts as usable.
+    ///
+    /// # Errors
+    /// Returns [`AnalysisError::InvalidConfig`] when no usable key is left.
+    pub async fn check_key_permissions(&self) -> Result<(), AnalysisError> {
+        let url = self.endpoint("/api/api-keys/me")?;
+        for (key, client) in self.clients.iter().enumerate() {
+            let granted = match client.get(url.clone()).send().await {
+                Ok(response) if response.status().is_success() => {
+                    response.json::<MyApiKey>().await.ok()
+                }
+                _ => None,
+            };
+            let Some(MyApiKey { permissions }) = granted else {
+                debug!(
+                    "Could not read the permissions of Immich key #{}",
+                    self.key_label(key)
+                );
+                continue;
+            };
+            let missing: Vec<&str> = REQUIRED_PERMISSIONS
+                .into_iter()
+                .filter(|required| {
+                    !permissions
+                        .iter()
+                        .any(|held| held == "all" || held == required)
+                })
+                .collect();
+            if !missing.is_empty() {
+                error!(
+                    "Immich key #{} lacks the permission {}; its assets are left out. Edit the key in Immich and restart",
+                    self.key_label(key),
+                    missing.join(", ")
+                );
+                self.lock_unusable_keys().insert(key);
+            }
+        }
+        if self.lock_unusable_keys().len() == self.clients.len() {
+            return Err(AnalysisError::InvalidConfig {
+                error: format!(
+                    "No Immich API key has all required permissions ({})",
+                    REQUIRED_PERMISSIONS.join(", ")
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn lock_unusable_keys(&self) -> MutexGuard<'_, HashSet<usize>> {
+        self.unusable_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Looks up the Immich user behind every key via `GET /api/users/me`, so log lines can
@@ -943,7 +1164,9 @@ impl ApiProvider {
                 self.observe_server_clock(response);
             }
             match reply {
-                Ok(response) if response.status().is_success() => return Ok((key, response)),
+                Ok(response) if response.status().is_success() && !is_web_page(&response) => {
+                    return Ok((key, response));
+                }
                 Ok(response) => {
                     let status = response.status();
                     let body = read_error_body(response).await;
@@ -951,6 +1174,10 @@ impl ApiProvider {
                         "Immich key #{}: HTTP {status} for asset {asset_id}: {body}",
                         self.key_label(key)
                     );
+                    if status.is_success() || is_unserved(status, &body) {
+                        failures.record(not_immich(Some(*asset_id), status, &body), false);
+                        continue;
+                    }
                     let not_found = is_not_found(status, &body);
                     failures.record(
                         AnalysisError::HttpError {
@@ -1131,8 +1358,12 @@ impl ApiProvider {
         let mut pending: Vec<PendingAsset> = Vec::new();
         let mut pending_seen: HashSet<Uuid> = HashSet::new();
         let mut last_error = None;
+        let unusable = self.lock_unusable_keys().clone();
 
         for (key, client) in self.clients.iter().enumerate() {
+            if unusable.contains(&key) {
+                continue;
+            }
             let key_since = key_cutoffs.get(&key).map(String::as_str).or(since);
             match self
                 .list_assets_for_key(client, &search_url, key_since)
@@ -1189,7 +1420,7 @@ impl ApiProvider {
             }
         }
 
-        if listing.failed_keys.len() == self.clients.len()
+        if listing.failed_keys.len().saturating_add(unusable.len()) == self.clients.len()
             && let Some(err) = last_error
         {
             return Err(err);
@@ -1221,7 +1452,11 @@ impl ApiProvider {
         Ok(listing)
     }
 
-    /// Fully paginates `POST /api/search/metadata` for one key.
+    /// Fully paginates `POST /api/search/metadata` for one key, by cursor where Immich has them.
+    ///
+    /// Whether it does shows in the first answer to a request by page number, which is then
+    /// repeated by cursor (once per run, see [`Self::lists_by_cursor`]). Hidden assets, the video
+    /// halves of Live Photos, are left out: Immich never makes a thumbnail for them.
     async fn list_assets_for_key(
         &self,
         client: &Client,
@@ -1232,22 +1467,13 @@ impl ApiProvider {
             assets: Vec::new(),
             pending: Vec::new(),
         };
-        let mut page: usize = 1;
+        let mut position = if self.lists_by_cursor.load(Ordering::Relaxed) {
+            PagePosition::Cursor(None)
+        } else {
+            PagePosition::Number(1)
+        };
         loop {
-            let mut body = serde_json::json!({
-                "page": page,
-                "size": Self::PAGE_SIZE,
-                "withExif": true,
-            });
-            if let Some(since_val) = since
-                && let Some(obj) = body.as_object_mut()
-            {
-                obj.insert(
-                    "createdAfter".to_owned(),
-                    serde_json::Value::String(since_val.to_owned()),
-                );
-            }
-
+            let body = position.search_body(since);
             // The monitor lists again on its next poll anyway; a full listing happens once per
             // run, so a single failed page must not cost a user's whole library.
             let search_result = if since.is_none() {
@@ -1256,6 +1482,27 @@ impl ApiProvider {
             } else {
                 self.search_page(client, search_url, &body).await?
             };
+
+            let has_cursors = search_result.assets.next_cursor.is_some();
+            match position {
+                PagePosition::Number(_) if has_cursors => {
+                    self.lists_by_cursor.store(true, Ordering::Relaxed);
+                    listing.assets.clear();
+                    listing.pending.clear();
+                    position = PagePosition::Cursor(None);
+                    continue;
+                }
+                // Immich was replaced by an older version, which ignores the filter: this answer
+                // is the whole library, whatever was asked for.
+                PagePosition::Cursor(_) if !has_cursors => {
+                    self.lists_by_cursor.store(false, Ordering::Relaxed);
+                    return Err(AnalysisError::ImmichConnectionError {
+                        asset_id: None,
+                        error: "Immich stopped listing by cursor (older version?)".to_owned(),
+                    });
+                }
+                _ => {}
+            }
 
             if search_result.assets.items.is_empty() {
                 break;
@@ -1274,6 +1521,10 @@ impl ApiProvider {
                     warn!("Skipping asset with malformed ID {:?}", item.id);
                     continue;
                 };
+                if item.visibility.as_deref() == Some("hidden") {
+                    debug!("Leaving out hidden asset {asset_id} (video half of a Live Photo)");
+                    continue;
+                }
                 if item.thumbhash.is_none_or(|hash| hash.is_empty()) {
                     debug!("Skipping asset {asset_id} without a generated thumbnail yet");
                     listing.pending.push(PendingAsset {
@@ -1293,10 +1544,28 @@ impl ApiProvider {
                 listing.assets.push((asset_id, owner));
             }
 
-            if search_result.assets.next_page.is_none() {
-                break;
+            let next = match &position {
+                PagePosition::Number(page) => search_result
+                    .assets
+                    .next_page
+                    .map(|_| PagePosition::Number(page.saturating_add(1))),
+                PagePosition::Cursor(_) => search_result
+                    .assets
+                    .next_cursor
+                    .and_then(|cursor| cursor.as_str().map(str::to_owned))
+                    .map(|cursor| PagePosition::Cursor(Some(cursor))),
+            };
+            match next {
+                None => break,
+                // Following it would never end.
+                Some(same) if same == position => {
+                    return Err(AnalysisError::JsonParsing {
+                        subject: Subject::AssetsList,
+                        error: "Immich sent the same page cursor twice".to_owned(),
+                    });
+                }
+                Some(following) => position = following,
             }
-            page = page.saturating_add(1);
         }
         Ok(listing)
     }
@@ -1322,20 +1591,27 @@ impl ApiProvider {
         self.observe_server_clock(&response);
         let status = response.status();
         if !status.is_success() {
+            let answer = read_error_body(response).await;
+            if is_unserved(status, &answer) {
+                return Err(not_immich(None, status, &answer));
+            }
             return Err(AnalysisError::HttpError {
                 status,
                 subject: Subject::AssetsList,
-                response: read_error_body(response).await,
+                response: answer,
             });
         }
         read_json(response, Subject::AssetsList).await
     }
 
-    /// The Immich users behind the keys, or `None` unless every key's user is known.
+    /// The Immich users behind the usable keys, or `None` unless every one of them is known.
     fn known_key_owners(&self) -> Option<HashSet<Uuid>> {
+        let unusable = self.lock_unusable_keys().clone();
         self.lock_key_users()
             .iter()
-            .map(|slot| slot.as_ref().map(|user| user.id))
+            .enumerate()
+            .filter(|(key, _)| !unusable.contains(key))
+            .map(|(_, slot)| slot.as_ref().map(|user| user.id))
             .collect()
     }
 

@@ -73,13 +73,26 @@ pub fn default_headers() -> HeaderMap {
     headers
 }
 
-/// Prepares text from a model for storage: removes control characters and `[AI]`/`[/AI]` markers.
+/// The answer without the model's reasoning, which some servers leave in the text as
+/// `<think>…</think>` (the opening tag is sometimes missing). Empty when the answer never got
+/// past the reasoning.
+fn without_reasoning(text: &str) -> &str {
+    match text.rsplit_once("</think>") {
+        Some((_, answer)) => answer,
+        None if text.trim_start().starts_with("<think>") => "",
+        None => text,
+    }
+}
+
+/// Prepares text from a model for storage: removes its reasoning, control characters and
+/// `[AI]`/`[/AI]` markers.
 ///
 /// Immich's database refuses NUL, so the write would fail every time. A marker inside the text
 /// would end the stored block early, and the rest would count as human text.
 #[must_use]
 pub fn clean_ai_text(text: &str) -> String {
-    text.replace("[AI]", "")
+    without_reasoning(text)
+        .replace("[AI]", "")
         .replace("[/AI]", "")
         .chars()
         .filter(|chr| !chr.is_control() || matches!(chr, '\n' | '\t'))

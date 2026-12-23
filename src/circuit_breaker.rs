@@ -216,6 +216,19 @@ impl CircuitBreakers {
         self.inner.notify.notify_waiters();
     }
 
+    /// Closes `host`'s breaker: a check outside a leased request showed that the host works.
+    pub fn close(&self, host: &str) {
+        let mut hosts = self.lock();
+        if let Some(state) = hosts.get_mut(host) {
+            *state = HostState {
+                generation: state.generation.wrapping_add(1),
+                ..HostState::default()
+            };
+        }
+        drop(hosts);
+        self.inner.notify.notify_waiters();
+    }
+
     /// Cooldown after trip number `trips` (1-based), before jitter.
     #[must_use]
     pub fn trip_cooldown(&self, trips: u32) -> Duration {

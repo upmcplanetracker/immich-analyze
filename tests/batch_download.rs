@@ -156,7 +156,10 @@ async fn missing_assets_are_skipped_without_a_download() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path(format!("/api/assets/{ASSET}")))
-        .respond_with(ResponseTemplate::new(404))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_json(json!({ "message": "Not found or no asset.read access" })),
+        )
         .mount(&server)
         .await;
     mount_thumbnail(&server, thumbnail(), 0).await;
