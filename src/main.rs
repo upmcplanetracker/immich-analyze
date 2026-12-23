@@ -167,6 +167,7 @@ async fn run(args: &Args) -> Result<(), Box<dyn Error>> {
             )
         );
         provider.resolve_key_names().await;
+        provider.check_key_permissions().await?;
         if args.immich_notifications && !args.monitor {
             notify::log_notification_setup(&provider);
         }

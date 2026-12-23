@@ -9,6 +9,8 @@ Writes AI descriptions for the photos and videos in your [Immich](https://immich
 
 ## Quick start
 
+Tested with Immich 4.x.
+
 You need a running Immich, an Immich API key ([permissions](docs/CONFIGURATION.md#api-key-permissions)) and a vision model. Add this to your Immich `docker-compose.yml`, with `IMMICH_API_URL` and `IMMICH_API_KEY` in `.env`:
 
 ```yaml

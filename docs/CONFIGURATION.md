@@ -27,7 +27,7 @@ New uploads are only analyzed once Immich has generated their thumbnail. During 
 
 ## Install
 
-You need a running Immich, an Immich API key (see [API key permissions](#api-key-permissions)), and a vision model. A good start with Ollama is the default, `qwen3-vl:4b-thinking-q4_K_M` (`ollama pull qwen3-vl:4b-thinking-q4_K_M`).
+You need a running Immich (tested with 4.x), an Immich API key (see [API key permissions](#api-key-permissions)), and a vision model. A good start with Ollama is the default, `qwen3-vl:4b-thinking-q4_K_M` (`ollama pull qwen3-vl:4b-thinking-q4_K_M`).
 
 The image `ghcr.io/upmcplanetracker/immich-analyze` is published for `linux/amd64` and `linux/arm64`.
 
@@ -117,7 +117,7 @@ Values are checked at startup, and a value that can't be understood stops the co
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `IMMICH_API_URL` | Immich address, e.g. `http://immich-server:2283`. A path prefix such as `https://example.com/immich` is kept | required |
+| `IMMICH_API_URL` | Immich address, e.g. `http://immich-server:2283`. A path prefix such as `https://example.com/immich` is kept, and a trailing `/api` is ignored | required |
 | `IMMICH_API_KEY` | API key, or several separated by commas (one per user, see [Several users](#several-users)) | required |
 | `IMMICH_ANALYZE_IMMICH_TIMEOUT` | Seconds allowed for each Immich request, including thumbnail downloads | `60` |
 | `IMMICH_ANALYZE_WAIT_FOR_IMMICH` | Wait for Immich to come up at startup | `true` |
@@ -157,7 +157,7 @@ The default prompt is: *Create a detailed description for the image for proper i
 |---|---|---|
 | `IMMICH_ANALYZE_MAX_CONCURRENT` | Assets analyzed at the same time | `4` |
 | `IMMICH_ANALYZE_TIMEOUT` | Seconds allowed for one analysis, including time spent queued in the model server | `300` |
-| `IMMICH_ANALYZE_MAX_RETRIES` | Rounds through all hosts for one asset before it counts as failed (0 = keep trying) | `0` |
+| `IMMICH_ANALYZE_MAX_RETRIES` | Rounds through all hosts for one asset before it counts as failed (0 = keep trying while the hosts are down, see [Failing hosts](#failing-hosts-and-shared-gpus)) | `0` |
 | `IMMICH_ANALYZE_RETRY_DELAY_SECONDS` | First wait between retry rounds (at least 1). It doubles each round | `5` |
 | `IMMICH_ANALYZE_MONITOR_RETRY_ATTEMPTS` | Monitor: how many times a new upload that failed for a passing reason is retried later (0 = never) | `5` |
 | `IMMICH_ANALYZE_BREAKER_FAILURE_THRESHOLD` | Failures in a row before a host is paused, see [Failing hosts](#failing-hosts-and-shared-gpus) | `3` |
@@ -199,13 +199,14 @@ Other safeguards at the edges:
 
 - **Text typed during an analysis wins.** An analysis takes a minute or more. Right before writing, the app reads the description again: with `none`, an asset that got a description in the meantime is left alone, and with `missing-ai` the caption as it is now is the one kept. (`all` replaces descriptions by design; with `PRESERVE_HUMAN` it also reads the current text right before writing.)
 - **Immich's clock is used for new uploads.** The monitor finds uploads by Immich's `createdAt`, which Immich stamps with its own clock. The app takes Immich's time from the `Date` header of its responses, so a container clock that is off, or corrected by NTP after boot, doesn't hide uploads. A difference of more than 5 seconds is logged once.
-- **An Immich outage is waited out.** If Immich stops answering in the middle of a pass (an update, a reboot), the app waits for it to come back and continues where it was. A description the model has already produced is kept and written then.
+- **An Immich outage is waited out.** If Immich stops answering in the middle of a pass (an update, a reboot), the app waits for it to come back and continues where it was. Immich's maintenance mode, and a reverse proxy answering in place of a stopped Immich, count as an outage too. A description the model has already produced is kept and written then.
 - **A failing key catches up.** If one user's key can't list assets for a while, new uploads of the other users carry on. Once the key works again, all of its uploads since then are picked up.
 - **Interrupted answers are retried.** An answer cut off midway, from Immich or the AI host, counts as a failed connection and is retried, like a timeout.
-- **Failed assets get more chances.** After the library pass, assets that failed for a reason that may pass (a server error, an empty answer from the model) are tried up to three more times, after 1, 5 and 15 minutes. In `batch` mode the app exits after that.
+- **Failed assets get more chances.** After the library pass, assets that failed for a reason that may pass (a server error, an empty answer from the model, an AI host that refuses requests for a while) are tried up to three more times, after 1, 5 and 15 minutes. In `batch` mode the app exits after that.
 - **Doubtful answers never overwrite.** If Immich's answer for an asset can't be read or is about something else, the asset counts as failed. It is not treated as having no description.
 - **One instance per state directory.** A second one stops at startup instead of analyzing the same assets.
-- **Known limit:** Immich lists the library page by page. If assets are deleted while the listing runs, an asset can slip from one page to the next and be missed until the next library pass.
+- **Deletions don't hide other assets.** From Immich 3.2 on, the library is listed with cursors, so assets deleted while the listing runs don't shift others out of it. Older versions list by page number, where an asset can be missed that way until the next library pass.
+- **Live Photos are described once.** Immich keeps their video half as a hidden asset without a thumbnail; it is left out.
 
 ## API key permissions
 
@@ -218,6 +219,8 @@ Create the key in Immich under *Account Settings → API Keys*. It needs:
 | `asset.update` | Write the descriptions |
 | `user.read` (recommended) | Show whose photo each log line is about, and find the admin for notifications |
 | `notification.create` (optional, admin key only) | Only for [Immich notifications](#immich-notifications) |
+
+The first three are checked at startup. A key that lacks one is reported and its assets are left out, because an analysis whose result can't be written is wasted. If no key has all three, the app stops.
 
 ## Several users
 
@@ -301,6 +304,8 @@ So unless the heartbeat is off, a longer silence means the container needs a loo
 
 Each AI host has its own circuit breaker. After `IMMICH_ANALYZE_BREAKER_FAILURE_THRESHOLD` failures in a row (errors, timeouts, no connection), the host is paused, for 60 s at first and longer each time, up to 10 min. Then one test request decides whether it is back. A "too many requests" (429) answer only pauses the host for as long as the host asks, and never counts as a failure. If every host is paused, the app waits instead of sending requests anyway, and it still reports healthy while waiting.
 
+Now and then a single image makes a model server crash or time out every time. After 5 failed rounds the app therefore sends the host a short text request. If that works, the image is the problem: it is set aside so the rest can go on, and tried again later like any other failed asset. If it doesn't, the host is down and the app keeps waiting.
+
 **If the model runs on a local GPU that other apps also use** (Ollama, llama.cpp, or a LiteLLM proxy in front of them), the timeout also counts time spent waiting in the model server's queue. To avoid pausing a host that is only busy:
 
 - set `IMMICH_ANALYZE_MAX_CONCURRENT=1`, since extra requests only wait in the model server's queue.
@@ -311,6 +316,7 @@ With OpenRouter, the defaults are fine.
 ## Troubleshooting
 
 - **Nothing gets described:** check the key permissions, and that `curl $IMMICH_API_URL/api/server/ping` answers `pong` from inside the container's network.
+- **`Immich key #… lacks the permission …` at startup:** edit the key in Immich (see [API key permissions](#api-key-permissions)) and restart.
 - **A key lists 0 assets:** that key lacks `asset.read`, or it belongs to a user with no assets.
 - **Model not found at startup:** check the model name against `curl http://ollama:11434/api/tags` (Ollama) or the server's model list.
 - **Slow analysis:** keep the `thumbnail` size. If descriptions miss detail, try `IMMICH_ANALYZE_THUMBNAIL_SIZE=preview` with `IMMICH_ANALYZE_MAX_IMAGE_SIZE=1024`.

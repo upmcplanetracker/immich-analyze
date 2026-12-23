@@ -156,6 +156,8 @@ pub struct Args {
     /// Prompt for generating image description
     #[arg(
         long,
+        // A prompt may well start with a list ("- Describe ...").
+        allow_hyphen_values = true,
         default_value = concat!(
             "Create a detailed description for the image for proper image search functionality. ",
             "In the response, provide only the description without introductory words. ",

@@ -22,7 +22,7 @@ use std::{
 use uuid::Uuid;
 use wiremock::{
     Mock, MockServer, ResponseTemplate, Times,
-    matchers::{method, path},
+    matchers::{body_partial_json, method, path},
 };
 
 const ASSET: Uuid = Uuid::from_u128(0x7001);
@@ -428,4 +428,399 @@ fn ai_settings_are_cleaned_and_checked_at_startup() {
 
     args.hosts = vec!["ollama:11434".to_owned()];
     assert!(validate_args(&args).is_err());
+}
+
+fn maintenance(verb: &str) -> ResponseTemplate {
+    let message = format!("Cannot {verb} /api/assets/{ASSET}");
+    ResponseTemplate::new(404).set_body_json(json!({ "message": message }))
+}
+
+fn server_config(maintenance_mode: bool) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({ "maintenanceMode": maintenance_mode }))
+}
+
+/// Immich in maintenance mode answers pings, and 404 for every asset. That is an outage: the
+/// asset is not gone, and the answer the model already gave must not be thrown away.
+#[tokio::test]
+async fn maintenance_mode_is_waited_out_before_and_after_the_analysis() {
+    let server = MockServer::start().await;
+    let route = format!("/api/assets/{ASSET}");
+    let pong = ResponseTemplate::new(200).set_body_json(json!({ "res": "pong" }));
+    mount(&server, "GET", "/api/server/ping", pong, 1..).await;
+    // Seen once at startup, then twice in maintenance mode for the read and twice for the write.
+    mount_first(
+        &server,
+        "GET",
+        "/api/server/config",
+        server_config(false),
+        1,
+    )
+    .await;
+    mount_first(&server, "GET", "/api/server/config", server_config(true), 2).await;
+    mount_first(
+        &server,
+        "GET",
+        "/api/server/config",
+        server_config(false),
+        1,
+    )
+    .await;
+    mount_first(&server, "GET", "/api/server/config", server_config(true), 2).await;
+    mount(
+        &server,
+        "GET",
+        "/api/server/config",
+        server_config(false),
+        1,
+    )
+    .await;
+    mount_first(&server, "GET", &route, maintenance("GET"), 1).await;
+    mount(&server, "GET", &route, asset_body(None), 2).await;
+    mount_thumbnail(&server, 1).await;
+    mount(&server, "POST", "/api/chat", answer("a cat"), 1).await;
+    mount_first(&server, "PUT", &route, maintenance("PUT"), 1).await;
+    mount(&server, "PUT", &route, asset_body(None), 1).await;
+
+    let provider = api(&server);
+    provider.wait_until_ready(1, 1).await.expect("ready");
+    let args = Args::try_parse_from(["immich-analyze"]).expect("arguments parse");
+    let results = process_assets_with_retry_rounds(
+        vec![AssetRef { id: ASSET }],
+        &provider,
+        &args,
+        hosts(vec![server.uri()], Interface::Ollama, 1),
+        None,
+        None,
+        &[],
+    )
+    .await;
+    assert!(
+        matches!(results.as_slice(), [(_, Ok(_))]),
+        "described, not skipped: {results:?}"
+    );
+}
+
+#[tokio::test]
+async fn startup_waits_for_the_end_of_maintenance_mode() {
+    let server = MockServer::start().await;
+    let pong = ResponseTemplate::new(200).set_body_json(json!({ "res": "pong" }));
+    mount(&server, "GET", "/api/server/ping", pong, 2).await;
+    mount_first(&server, "GET", "/api/server/config", server_config(true), 1).await;
+    mount(
+        &server,
+        "GET",
+        "/api/server/config",
+        server_config(false),
+        1,
+    )
+    .await;
+    api(&server).wait_until_ready(10, 1).await.expect("ready");
+}
+
+/// Answers of a proxy (its own 404, a login page with status 200) are not Immich's.
+#[tokio::test]
+async fn answers_of_a_proxy_are_retryable_and_never_a_missing_asset() {
+    for response in [
+        ResponseTemplate::new(404).set_body_string("404 page not found"),
+        ResponseTemplate::new(200).set_body_raw("<html>Sign in</html>", "text/html; charset=utf-8"),
+    ] {
+        let server = MockServer::start().await;
+        let route = format!("/api/assets/{ASSET}");
+        mount(&server, "GET", &route, response.clone(), 1).await;
+        mount(&server, "PUT", &route, response, 1).await;
+        let provider = ApiProvider::new(&server.uri(), &["key".to_owned()]).expect("valid");
+        let read = provider.get_asset_metadata(&ASSET).await.map(|_| ());
+        let write = provider.update_description(&ASSET, "text").await;
+        for result in [read, write] {
+            assert!(
+                matches!(&result, Err(err @ AnalysisError::ImmichConnectionError { .. }) if err.is_retryable()),
+                "{result:?}"
+            );
+        }
+    }
+}
+
+fn listed(id: u128) -> serde_json::Value {
+    json!({ "id": Uuid::from_u128(id), "thumbhash": "x", "visibility": "timeline" })
+}
+
+fn page(
+    items: &[serde_json::Value],
+    next_page: Option<&str>,
+    next_cursor: Option<&str>,
+) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "assets": { "items": items, "nextPage": next_page, "nextCursor": next_cursor }
+    }))
+}
+
+async fn mount_search(
+    server: &MockServer,
+    body: serde_json::Value,
+    response: ResponseTemplate,
+    calls: u64,
+) {
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(body))
+        .respond_with(response)
+        .expect(calls)
+        .mount(server)
+        .await;
+}
+
+/// Page numbers skip assets when others are deleted meanwhile, cursors do not. Once Immich
+/// shows that it has them, every listing uses them, the monitor's included.
+#[tokio::test]
+async fn immich_with_cursors_is_listed_by_cursor() {
+    let server = MockServer::start().await;
+    let not_trashed = json!({ "trashedAt": { "eq": null } });
+    mount_search(
+        &server,
+        json!({ "page": 1_i32 }),
+        page(&[listed(1)], Some("2"), None),
+        1,
+    )
+    .await;
+    mount_search(
+        &server,
+        json!({ "cursor": "after-1" }),
+        page(&[listed(2)], None, None),
+        1,
+    )
+    .await;
+    mount_search(
+        &server,
+        json!({ "filter": { "createdAt": { "gte": "2026-12-01T00:00:00.000Z" } } }),
+        page(&[listed(3)], None, None),
+        1,
+    )
+    .await;
+    mount_search(
+        &server,
+        json!({ "filter": not_trashed }),
+        page(&[listed(1)], None, Some("after-1")),
+        1,
+    )
+    .await;
+    let provider = api(&server);
+    let all = provider.get_assets().await.expect("listed");
+    assert_eq!(
+        all.iter()
+            .map(|asset| asset.id.as_u128())
+            .collect::<Vec<_>>(),
+        vec![1, 2],
+        "the page read to find out is not counted twice"
+    );
+    let new = provider
+        .get_assets_since_timestamp("2026-12-01T00:00:00.000Z")
+        .await
+        .expect("listed");
+    assert_eq!(new.len(), 1);
+}
+
+#[tokio::test]
+async fn immich_without_cursors_is_listed_by_page_number() {
+    let server = MockServer::start().await;
+    for (number, next) in [(1_u128, Some("2")), (2, None)] {
+        let response = ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [listed(number)], "nextPage": next }
+        }));
+        let body = json!({ "page": u64::try_from(number).expect("small") });
+        mount_search(&server, body, response, 1).await;
+    }
+    assert_eq!(api(&server).get_assets().await.expect("listed").len(), 2);
+}
+
+/// An older Immich ignores the filter and would return the whole library as new uploads.
+#[tokio::test]
+async fn an_answer_that_ignored_the_filter_is_not_used() {
+    let server = MockServer::start().await;
+    mount_search(&server, json!({ "page": 1_i32 }), page(&[], None, None), 1).await;
+    let old = ResponseTemplate::new(200).set_body_json(json!({
+        "assets": { "items": [listed(1)], "nextPage": "2" }
+    }));
+    mount_search(&server, json!({ "filter": {} }), old, 1).await;
+    let result = api(&server)
+        .get_assets_since_timestamp("2026-12-01T00:00:00.000Z")
+        .await;
+    assert!(result.is_err(), "{result:?}");
+}
+
+#[tokio::test]
+async fn a_repeated_cursor_ends_the_listing_with_an_error() {
+    let server = MockServer::start().await;
+    mount_search(&server, json!({ "page": 1_i32 }), page(&[], None, None), 1).await;
+    let stuck = page(&[listed(1)], None, Some("same"));
+    mount_search(&server, json!({ "filter": {} }), stuck, 2).await;
+    let result = tokio::time::timeout(Duration::from_secs(5), api(&server).get_assets()).await;
+    assert!(result.expect("does not loop").is_err());
+}
+
+/// The video half of a Live Photo never gets a thumbnail; waiting for one would hold the
+/// monitor's listing window and resume point back for hours.
+#[tokio::test]
+async fn hidden_assets_are_neither_listed_nor_waited_for() {
+    let server = MockServer::start().await;
+    let hidden = json!({ "id": Uuid::from_u128(9), "thumbhash": null, "visibility": "hidden" });
+    let fresh = json!({ "id": Uuid::from_u128(8), "thumbhash": null, "visibility": "timeline" });
+    let response = ResponseTemplate::new(200).set_body_json(json!({
+        "assets": { "items": [listed(1), hidden, fresh], "nextPage": null }
+    }));
+    mount(&server, "POST", "/api/search/metadata", response, 1).await;
+    let listing = api(&server).list_assets(None).await.expect("listed");
+    assert_eq!(listing.assets.len(), 1);
+    assert_eq!(
+        listing
+            .pending
+            .iter()
+            .map(|asset| asset.id.as_u128())
+            .collect::<Vec<_>>(),
+        vec![8]
+    );
+}
+
+async fn mount_permissions(server: &MockServer, key: &str, permissions: &[&str]) {
+    Mock::given(method("GET"))
+        .and(path("/api/api-keys/me"))
+        .and(wiremock::matchers::header("x-api-key", key))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "permissions": permissions })),
+        )
+        .mount(server)
+        .await;
+}
+
+/// A key that cannot write would cost one analysis per asset, on every start, for nothing.
+#[tokio::test]
+async fn a_key_that_cannot_write_is_left_out_before_anything_is_analyzed() {
+    let server = MockServer::start().await;
+    mount_permissions(&server, "full", &["all"]).await;
+    mount_permissions(&server, "read-only", &["asset.read", "asset.view"]).await;
+    let response = ResponseTemplate::new(200).set_body_json(json!({
+        "assets": { "items": [listed(1)], "nextPage": null }
+    }));
+    mount(&server, "POST", "/api/search/metadata", response, 1).await;
+
+    let both = ["full".to_owned(), "read-only".to_owned()];
+    let provider = ApiProvider::new(&server.uri(), &both).expect("valid");
+    provider
+        .check_key_permissions()
+        .await
+        .expect("one key is usable");
+    let listing = provider.list_assets(None).await.expect("listed");
+    assert_eq!((listing.assets.len(), listing.failed_keys.len()), (1, 0));
+
+    let provider = ApiProvider::new(&server.uri(), &["read-only".to_owned()]).expect("valid");
+    let result = provider.check_key_permissions().await;
+    assert!(
+        matches!(result, Err(AnalysisError::InvalidConfig { .. })),
+        "{result:?}"
+    );
+
+    // Permissions that cannot be read are no reason to stop.
+    let provider = ApiProvider::new(&server.uri(), &["unknown".to_owned()]).expect("valid");
+    provider.check_key_permissions().await.expect("usable");
+}
+
+/// With unlimited retries, an image that crashes the model server every time must not hold its
+/// slot forever; a real outage must still be waited out.
+#[tokio::test]
+async fn an_image_no_host_can_handle_is_set_aside_but_an_outage_is_not() {
+    let test_request = json!({ "messages": [{ "content": "Reply with OK" }] });
+    for host_works in [true, false] {
+        let server = MockServer::start().await;
+        if host_works {
+            Mock::given(method("POST"))
+                .and(path("/api/chat"))
+                .and(body_partial_json(&test_request))
+                .respond_with(answer("OK"))
+                .mount(&server)
+                .await;
+        }
+        let failure = ResponseTemplate::new(500);
+        mount(&server, "POST", "/api/chat", failure, 5..).await;
+        let manager = hosts(vec![server.uri()], Interface::Ollama, 0);
+        let result = tokio::time::timeout(Duration::from_secs(2), analyze(&manager)).await;
+        if host_works {
+            let err = result.expect("ends").expect_err("not analyzed");
+            assert!(err.is_worth_another_try(), "{err:?}");
+            assert_eq!(manager.breaker_state(&server.uri()), BreakerState::Closed);
+        } else {
+            assert!(result.is_err(), "keeps waiting for the host");
+        }
+    }
+}
+
+/// A model being pulled again, or a proxy waiting for its database, refuses every request for
+/// a while. New uploads must not be dropped for that.
+#[tokio::test]
+async fn assets_refused_by_every_host_get_another_try() {
+    for status in [401, 403, 404] {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            "POST",
+            "/api/chat",
+            ResponseTemplate::new(status),
+            1,
+        )
+        .await;
+        let err = analyze(&hosts(vec![server.uri()], Interface::Ollama, 0))
+            .await
+            .expect_err("refused");
+        assert!(err.is_worth_another_try() && !err.is_retryable(), "{err:?}");
+    }
+}
+
+#[test]
+fn the_models_reasoning_is_not_part_of_the_description() {
+    assert_eq!(
+        clean_ai_text("<think>\nA cat?\n</think>\n\nA cat."),
+        "A cat."
+    );
+    assert_eq!(clean_ai_text("A cat?</think>A cat."), "A cat.");
+    assert_eq!(clean_ai_text("<think>Cut off in the mid"), "");
+}
+
+/// Immich 4 may send `null` for a name that used to be an empty string. The key's user must
+/// still be known, or partners' assets are analyzed for nothing.
+#[tokio::test]
+async fn a_user_without_a_name_is_still_identified() {
+    let server = MockServer::start().await;
+    let user = ResponseTemplate::new(200)
+        .set_body_json(json!({ "id": ASSET, "name": null, "isAdmin": true }));
+    mount(&server, "GET", "/api/users/me", user, 1).await;
+    let provider = api(&server);
+    provider.resolve_key_names().await;
+    assert_eq!(provider.key_user(0).map(|known| known.id), Some(ASSET));
+}
+
+#[tokio::test]
+async fn the_immich_address_may_end_in_api_but_needs_a_scheme() {
+    let server = MockServer::start().await;
+    let pong = ResponseTemplate::new(200).set_body_json(json!({ "res": "pong" }));
+    mount(&server, "GET", "/immich/api/server/ping", pong, 3).await;
+    for address in ["/immich", "/immich/api", "/immich/api/"] {
+        ApiProvider::new(&format!("{}{address}", server.uri()), &["key".to_owned()])
+            .expect("valid")
+            .wait_until_ready(1, 1)
+            .await
+            .expect("ready");
+    }
+    for address in ["immich-server:2283", "192.168.1.2:2283", ""] {
+        let result = ApiProvider::new(address, &["key".to_owned()]);
+        assert!(
+            matches!(result, Err(AnalysisError::InvalidConfig { .. })),
+            "{address}"
+        );
+    }
+}
+
+#[test]
+fn a_prompt_may_start_with_a_dash() {
+    let args = Args::try_parse_from(["immich-analyze", "--prompt", "- Describe it", "--combined"])
+        .expect("parses");
+    assert_eq!(args.prompt, "- Describe it");
+    assert!(args.combined);
 }

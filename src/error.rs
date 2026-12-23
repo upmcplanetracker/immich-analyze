@@ -84,6 +84,13 @@ pub enum AnalysisError {
         asset_id: Uuid,
         message: String,
     },
+    /// Every AI host refused the request for a reason of its own (wrong key, model not loaded).
+    #[error("AI service refused the request (HTTP {status}) for {asset_id}: {message}")]
+    HostRefused {
+        status: StatusCode,
+        asset_id: Uuid,
+        message: String,
+    },
     #[error("Permanently rejected for {asset_id}: {reason}")]
     PermanentlyRejected { asset_id: Uuid, reason: String },
 }
@@ -228,6 +235,17 @@ impl AnalysisError {
                 message = message
             )
             .to_string(),
+            Self::HostRefused {
+                status,
+                asset_id,
+                message,
+            } => rust_i18n::t!(
+                "error.host_refused",
+                asset_id = asset_id,
+                status = status.to_string(),
+                message = message
+            )
+            .to_string(),
             Self::PermanentlyRejected { asset_id, reason } => rust_i18n::t!(
                 "error.permanently_rejected",
                 asset_id = asset_id,
@@ -269,6 +287,7 @@ impl AnalysisError {
             | Self::NoHostsConfigured
             | Self::ModelNotFound { .. }
             | Self::ProviderRejected { .. }
+            | Self::HostRefused { .. }
             | Self::PermanentlyRejected { .. } => false,
         }
     }
@@ -276,8 +295,10 @@ impl AnalysisError {
     /// Whether the asset deserves another try later (monitor retries, batch retry rounds).
     ///
     /// Besides [`Self::is_retryable`] errors, that is an unusable answer: models return an empty
-    /// or malformed one now and then, and it says nothing about the asset. Within one analysis
-    /// these are not retried, since that loop can be unlimited.
+    /// or malformed one now and then, and it says nothing about the asset. The same goes for AI
+    /// hosts that refuse every request, for example while the model is being pulled again or a
+    /// proxy waits for its database. Within one analysis these are not retried, since that loop
+    /// can be unlimited.
     #[must_use]
     pub fn is_worth_another_try(&self) -> bool {
         self.is_retryable()
@@ -285,6 +306,7 @@ impl AnalysisError {
                 self,
                 Self::EmptyResponse { .. }
                     | Self::EmptyFile { .. }
+                    | Self::HostRefused { .. }
                     | Self::JsonParsing {
                         subject: Subject::Asset(_),
                         ..
@@ -331,7 +353,8 @@ impl AnalysisError {
             | Self::ImmichConnectionError { .. }
             | Self::NoHostsConfigured
             | Self::ModelNotFound { .. }
-            | Self::ProviderRejected { .. } => false,
+            | Self::ProviderRejected { .. }
+            | Self::HostRefused { .. } => false,
         }
     }
 }
