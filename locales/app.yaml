@@ -179,6 +179,8 @@ error.immich_connection_failed_for_asset:
   en: "Failed to connect to Immich for asset %{asset_id}: %{error}"
 immich.key_listing_summary:
   en: "Immich key #%{key}: %{total} assets listed (%{new} new, %{shared} also visible to an earlier key)"
+immich.key_listing_summary_filtered:
+  en: "Immich key #%{key}: %{total} assets to describe listed (%{new} new, %{shared} also visible to an earlier key)"
 immich.key_listing_failed:
   en: "Immich key #%{key}: asset listing failed, continuing with the other keys: %{error}"
 monitor.retry_scheduled:

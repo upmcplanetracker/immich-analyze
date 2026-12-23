@@ -18,7 +18,7 @@ There are three modes (`IMMICH_ANALYZE_MODE`):
 
 For each asset, the app:
 
-1. checks whether it needs a description (see [Existing descriptions](#existing-descriptions)). Skipped assets cost one metadata request.
+1. checks whether it needs a description (see [Existing descriptions](#existing-descriptions)). From Immich 3.2 on, assets that don't need one aren't even listed; on older versions each costs one metadata request.
 2. downloads Immich's thumbnail of it. The default is the small `thumbnail` rendition.
 3. sends it to the AI host with the prompt, optionally enriched with the asset's metadata.
 4. writes the answer back to the asset's description, wrapped in `[AI]...[/AI]`.
@@ -186,7 +186,7 @@ A container restart (an update, a reboot, a crash) must neither lose work nor re
 
 | After a restart | Without a state directory | With `IMMICH_ANALYZE_STATE_DIR` |
 |---|---|---|
-| `combined` / `batch`, policy `none` or `missing-ai` | Resumes by itself: finished assets have their description, so they are skipped (one metadata request each) | same |
+| `combined` / `batch`, policy `none` or `missing-ai` | Resumes by itself: finished assets have their description, so they are skipped (Immich 3.2+: not listed at all; older: one metadata request each) | same |
 | `combined` / `batch`, policy `all` | Starts the pass over the whole library from the beginning (warned at startup) | Skips what this pass already rewrote and continues |
 | `monitor` | Watches from the restart on: uploads made while it was down, and new uploads that were still queued or waiting for a retry, are not picked up (warned at startup) | Resumes from the earliest unfinished point, so those uploads are picked up |
 
@@ -227,7 +227,7 @@ The first three are checked at startup. A key that lacks one is reported and its
 Immich only lets the owner of an asset change its description. To describe everyone's photos, give the app one key per user in `IMMICH_API_KEY`, separated by commas.
 
 - Each asset is read and written with its owner's key. Assets shared with several users (partner sharing) are only processed once.
-- If one key fails, for example because it expired or lacks a permission, the others keep working. At startup, the log shows how many assets each key found (`Immich key #2: 1038 assets listed`). If a key shows `0 assets`, check its permissions.
+- If one key fails, for example because it expired or lacks a permission, the others keep working. At startup, the log shows how many assets each key found: with Immich 3.2+ those still to be described (`Immich key #2: 38 assets to describe listed`), otherwise, and with `all`, its whole library (`1038 assets listed`).
 - Assets whose owner has no key here can't be written. If every key has `user.read`, they are left out from the start (the log says how many). Otherwise each costs an analysis and shows up as a failure.
 - With `user.read`, log lines name the owner (`Finished processing: [Melissa] 82e3…`), and the statistics at the end show totals for each user. The monitor's progress line and the end of each batch of new uploads show them per user too.
 
@@ -317,7 +317,7 @@ With OpenRouter, the defaults are fine.
 
 - **Nothing gets described:** check the key permissions, and that `curl $IMMICH_API_URL/api/server/ping` answers `pong` from inside the container's network.
 - **`Immich key #… lacks the permission …` at startup:** edit the key in Immich (see [API key permissions](#api-key-permissions)) and restart.
-- **A key lists 0 assets:** that key lacks `asset.read`, or it belongs to a user with no assets.
+- **A key shows `0 assets to describe listed`:** everything of that user is described already. With `0 assets listed`, the user has no assets.
 - **Model not found at startup:** check the model name against `curl http://ollama:11434/api/tags` (Ollama) or the server's model list.
 - **Slow analysis:** keep the `thumbnail` size. If descriptions miss detail, try `IMMICH_ANALYZE_THUMBNAIL_SIZE=preview` with `IMMICH_ANALYZE_MAX_IMAGE_SIZE=1024`.
 - **Hosts keep getting paused:** see [Failing hosts and shared GPUs](#failing-hosts-and-shared-gpus).

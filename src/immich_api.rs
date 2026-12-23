@@ -1,5 +1,5 @@
 use crate::{
-    args::ThumbnailSize,
+    args::{OverwritePolicy, ThumbnailSize},
     circuit_breaker::exponential,
     error::{AnalysisError, Subject},
     health::{mark_activity, sleep_with_heartbeat},
@@ -9,7 +9,7 @@ use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
 use log::{debug, error, info, warn};
 use reqwest::{
-    Client, RequestBuilder, Response, StatusCode,
+    Client, Method, RequestBuilder, Response, StatusCode,
     header::{CONTENT_TYPE, DATE, HeaderValue},
 };
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
@@ -230,6 +230,35 @@ struct AssetSearchResult {
     next_cursor: Option<Value>,
 }
 
+/// Which assets a listing returns.
+#[derive(Debug, Clone, Copy)]
+struct Selection<'a> {
+    /// Only assets uploaded since this ISO 8601 time.
+    since: Option<&'a str>,
+    /// Only assets this overwrite policy would analyze, going by their description. Needs an
+    /// Immich that lists by cursor; older ones return every asset.
+    needed_by: OverwritePolicy,
+}
+
+/// The search conditions, one of which holds for every description `policy` would analyze;
+/// `None` when it analyzes every asset.
+///
+/// This only saves looking at each asset. Whether one is analyzed is still decided by
+/// [`crate::utils::check_overwrite_policy`], so conditions may match too much, never too little.
+fn description_conditions(policy: OverwritePolicy) -> Option<Value> {
+    // Immich up to 4 stores "no description" as an empty string and plans `null` for 5.
+    let none = serde_json::json!({ "description": { "eq": null } });
+    let empty = serde_json::json!({ "description": { "eq": "" } });
+    match policy {
+        OverwritePolicy::All => None,
+        OverwritePolicy::None => Some(serde_json::json!([none, empty])),
+        OverwritePolicy::MissingAi => {
+            let no_ai_block = serde_json::json!({ "description": { "notLike": "[/AI]" } });
+            Some(serde_json::json!([none, empty, no_ai_block]))
+        }
+    }
+}
+
 /// Where the next page of a listing starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PagePosition {
@@ -245,7 +274,7 @@ impl PagePosition {
     ///
     /// The two ways cannot be mixed: with a cursor, Immich takes conditions only in `filter`.
     /// That form lists trashed assets too unless told otherwise.
-    fn search_body(&self, since: Option<&str>) -> Value {
+    fn search_body(&self, selection: Selection<'_>) -> Value {
         let mut body = serde_json::json!({ "size": ApiProvider::PAGE_SIZE, "withExif": true });
         let Some(fields) = body.as_object_mut() else {
             return body;
@@ -253,14 +282,20 @@ impl PagePosition {
         match self {
             Self::Number(page) => {
                 fields.insert("page".to_owned(), (*page).into());
-                if let Some(cutoff) = since {
+                if let Some(cutoff) = selection.since {
                     fields.insert("createdAfter".to_owned(), cutoff.into());
                 }
             }
             Self::Cursor(cursor) => {
                 let mut filter = serde_json::json!({ "trashedAt": { "eq": null } });
-                if let (Some(cutoff), Some(conditions)) = (since, filter.as_object_mut()) {
-                    conditions.insert("createdAt".to_owned(), serde_json::json!({ "gte": cutoff }));
+                if let Some(conditions) = filter.as_object_mut() {
+                    if let Some(cutoff) = selection.since {
+                        conditions
+                            .insert("createdAt".to_owned(), serde_json::json!({ "gte": cutoff }));
+                    }
+                    if let Some(any_of) = description_conditions(selection.needed_by) {
+                        conditions.insert("or".to_owned(), any_of);
+                    }
                 }
                 fields.insert("filter".to_owned(), filter);
                 if let Some(token) = cursor {
@@ -283,8 +318,9 @@ struct KeyRouting {
     assets: HashMap<Uuid, AssetRoute>,
     /// Immich user ID → index of the key that belongs to that user.
     ///
-    /// Learned from full listings that contain a single owner, and from successful writes
-    /// (only the owner's key can update an asset, partner/shared access is read-only).
+    /// Learned from `GET /api/users/me`, from complete listings that contain a single owner, and
+    /// from successful writes (only the owner's key can update an asset, partner/shared access
+    /// is read-only).
     user_keys: HashMap<Uuid, usize>,
 }
 
@@ -313,6 +349,8 @@ struct KeyFailures {
     worst: Option<(u8, AnalysisError)>,
     attempts: usize,
     not_found: usize,
+    /// The HTTP method itself was refused, see [`refuses_method`].
+    method_refused: bool,
 }
 
 impl KeyFailures {
@@ -390,10 +428,24 @@ fn is_not_found(status: StatusCode, body: &str) -> bool {
 /// Taken for "not found", either would skip the rest of the library without a word.
 fn is_unserved(status: StatusCode, body: &str) -> bool {
     status == StatusCode::NOT_FOUND
-        && serde_json::from_str::<Value>(body)
-            .ok()
-            .and_then(|json| Some(json.get("message")?.as_str()?.to_owned()))
-            .is_none_or(|message| message.starts_with("Cannot "))
+        && api_message(body).is_none_or(|message| message.starts_with("Cannot "))
+}
+
+/// The `message` of an error answer from Immich's API; `None` when it is from something else.
+fn api_message(body: &str) -> Option<String> {
+    let json = serde_json::from_str::<Value>(body).ok()?;
+    Some(json.get("message")?.as_str()?.to_owned())
+}
+
+/// Whether the answer may be about the HTTP method: Immich has no such route (`Cannot PATCH …`),
+/// or a proxy in front of it does not let the method through.
+fn refuses_method(status: StatusCode, body: &str) -> bool {
+    is_unserved(status, body)
+        || matches!(
+            status,
+            StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+        )
+        || (status == StatusCode::FORBIDDEN && api_message(body).is_none())
 }
 
 /// Whether the answer is a web page. Immich's API never sends one; a login page or an error
@@ -558,6 +610,9 @@ pub struct ApiProvider {
     outage_reported: Arc<AtomicBool>,
     /// Whether Immich lists by cursor (3.2 or newer), learned from its first listing.
     lists_by_cursor: Arc<AtomicBool>,
+    /// Whether descriptions are written with `PUT` instead of `PATCH`, see
+    /// [`Self::update_description`].
+    updates_with_put: Arc<AtomicBool>,
     /// Keys (by index) that lack a permission in [`REQUIRED_PERMISSIONS`], filled by
     /// [`Self::check_key_permissions`]. Their assets are left out of every listing.
     unusable_keys: Arc<Mutex<HashSet<usize>>>,
@@ -671,6 +726,7 @@ impl ApiProvider {
             ping_seen: Arc::default(),
             outage_reported: Arc::default(),
             lists_by_cursor: Arc::default(),
+            updates_with_put: Arc::default(),
             unusable_keys: Arc::default(),
         })
     }
@@ -978,6 +1034,9 @@ impl ApiProvider {
                                     is_admin: user.is_admin,
                                 });
                             }
+                            if let Some(id) = user.id {
+                                self.routing().user_keys.entry(id).or_insert(key);
+                            }
                             name
                         }
                         Err(err) => {
@@ -1170,6 +1229,7 @@ impl ApiProvider {
                 Ok(response) => {
                     let status = response.status();
                     let body = read_error_body(response).await;
+                    failures.method_refused |= refuses_method(status, &body);
                     debug!(
                         "Immich key #{}: HTTP {status} for asset {asset_id}: {body}",
                         self.key_label(key)
@@ -1330,7 +1390,21 @@ impl ApiProvider {
     /// Returns [`AnalysisError::InvalidConfig`] when the search URL cannot be built, and the
     /// last key's error when every key's listing failed.
     pub async fn list_assets(&self, since: Option<&str>) -> Result<AssetListing, AnalysisError> {
-        self.list_with_cutoffs(since, &HashMap::new()).await
+        self.list_with_cutoffs(since, &HashMap::new(), OverwritePolicy::All)
+            .await
+    }
+
+    /// Lists the library for a pass with `policy`: from Immich 3.2 on only the assets the policy
+    /// would analyze, so that a restart does not have to look at every described asset again.
+    /// Older versions return every asset; the caller checks each one either way.
+    ///
+    /// # Errors
+    /// Same as [`Self::list_assets`].
+    pub async fn list_library(
+        &self,
+        policy: OverwritePolicy,
+    ) -> Result<AssetListing, AnalysisError> {
+        self.list_with_cutoffs(None, &HashMap::new(), policy).await
     }
 
     /// Lists assets created after `since`, or after a key's own cutoff in `key_cutoffs` (by key
@@ -1343,13 +1417,15 @@ impl ApiProvider {
         since: &str,
         key_cutoffs: &HashMap<usize, String>,
     ) -> Result<AssetListing, AnalysisError> {
-        self.list_with_cutoffs(Some(since), key_cutoffs).await
+        self.list_with_cutoffs(Some(since), key_cutoffs, OverwritePolicy::All)
+            .await
     }
 
     async fn list_with_cutoffs(
         &self,
         since: Option<&str>,
         key_cutoffs: &HashMap<usize, String>,
+        policy: OverwritePolicy,
     ) -> Result<AssetListing, AnalysisError> {
         let search_url = self.endpoint("/api/search/metadata")?;
 
@@ -1364,12 +1440,17 @@ impl ApiProvider {
             if unusable.contains(&key) {
                 continue;
             }
-            let key_since = key_cutoffs.get(&key).map(String::as_str).or(since);
+            let selection = Selection {
+                since: key_cutoffs.get(&key).map(String::as_str).or(since),
+                needed_by: policy,
+            };
             match self
-                .list_assets_for_key(client, &search_url, key_since)
+                .list_assets_for_key(client, &search_url, selection)
                 .await
             {
                 Ok(key_listing) => {
+                    let filtered = policy != OverwritePolicy::All
+                        && self.lists_by_cursor.load(Ordering::Relaxed);
                     pending.extend(
                         key_listing
                             .pending
@@ -1381,17 +1462,27 @@ impl ApiProvider {
                     let new = self.record_listing(
                         key,
                         &key_listing.assets,
-                        since.is_none(),
+                        since.is_none() && !filtered,
                         &mut seen,
                         &mut listing.assets,
                     );
-                    let summary = rust_i18n::t!(
-                        "immich.key_listing_summary",
-                        key = self.key_label(key),
-                        total = total,
-                        new = new,
-                        shared = total.saturating_sub(new)
-                    );
+                    let summary = if filtered {
+                        rust_i18n::t!(
+                            "immich.key_listing_summary_filtered",
+                            key = self.key_label(key),
+                            total = total,
+                            new = new,
+                            shared = total.saturating_sub(new)
+                        )
+                    } else {
+                        rust_i18n::t!(
+                            "immich.key_listing_summary",
+                            key = self.key_label(key),
+                            total = total,
+                            new = new,
+                            shared = total.saturating_sub(new)
+                        )
+                    };
                     // Monitor mode polls every few seconds: keep incremental summaries at debug.
                     if since.is_none() {
                         info!("{summary}");
@@ -1461,7 +1552,7 @@ impl ApiProvider {
         &self,
         client: &Client,
         search_url: &Url,
-        since: Option<&str>,
+        selection: Selection<'_>,
     ) -> Result<KeyListing, AnalysisError> {
         let mut listing = KeyListing {
             assets: Vec::new(),
@@ -1473,10 +1564,10 @@ impl ApiProvider {
             PagePosition::Number(1)
         };
         loop {
-            let body = position.search_body(since);
+            let body = position.search_body(selection);
             // The monitor lists again on its next poll anyway; a full listing happens once per
             // run, so a single failed page must not cost a user's whole library.
-            let search_result = if since.is_none() {
+            let search_result = if selection.since.is_none() {
                 self.retry_transient(|| self.search_page(client, search_url, &body))
                     .await?
             } else {
@@ -1637,6 +1728,7 @@ impl ApiProvider {
     }
 
     /// Merges one key's listing into the routing table and the de-duplicated output.
+    /// `full_listing` says that it covers everything the key can see.
     ///
     /// Returns how many of the key's assets were not already listed by an earlier key.
     fn record_listing(
@@ -1673,7 +1765,7 @@ impl ApiProvider {
                 });
         }
         // A full listing with exactly one owner (no partner assets) identifies the key's user.
-        // Incremental listings are too small a sample to conclude that.
+        // Incremental and filtered listings do not: what is left may all be a partner's.
         if full_listing
             && owners.len() == 1
             && let Some(&owner) = owners.iter().next()
@@ -1726,9 +1818,51 @@ impl ApiProvider {
         .await
     }
 
+    /// Sends one asset update with `PATCH` or `PUT`, whichever worked last, and with the other one
+    /// when that is refused.
+    ///
+    /// In maintenance mode Immich refuses both; that teaches nothing, and the first answer stands.
+    async fn send_update(
+        &self,
+        asset_id: &Uuid,
+        url: &Url,
+        body: &Value,
+    ) -> Result<(usize, Response), KeyFailures> {
+        let put_first = self.updates_with_put.load(Ordering::Relaxed);
+        let (usual, other) = if put_first {
+            (Method::PUT, Method::PATCH)
+        } else {
+            (Method::PATCH, Method::PUT)
+        };
+        let request = |client: &Client, method: &Method| {
+            client.request(method.clone(), url.clone()).json(body)
+        };
+        let refused = match self
+            .send_for_asset(asset_id, |client| request(client, &usual))
+            .await
+        {
+            Err(failures) if failures.method_refused => failures,
+            outcome => return outcome,
+        };
+        match self
+            .send_for_asset(asset_id, |client| request(client, &other))
+            .await
+        {
+            Ok(written) => {
+                debug!("Immich takes asset updates with {other}, not {usual}");
+                self.updates_with_put.store(!put_first, Ordering::Relaxed);
+                Ok(written)
+            }
+            Err(failures) if failures.method_refused => Err(refused),
+            Err(failures) => Err(failures),
+        }
+    }
+
     /// Updates the description for an asset.
     ///
-    /// Calls `PUT /api/assets/{id}` (requires `asset.update` permission).
+    /// Calls `PATCH /api/assets/{id}` (requires `asset.update` permission), or `PUT` when that is
+    /// refused: Immich has `PATCH` since 3.0 and plans to drop `PUT` in 5. The one that worked is
+    /// used first from then on.
     /// Tries the asset's owner key first, then the other keys; the key that succeeds is
     /// remembered as the owner's key.
     ///
@@ -1745,21 +1879,12 @@ impl ApiProvider {
         asset_id: &Uuid,
         description: &str,
     ) -> Result<(), AnalysisError> {
-        #[derive(serde::Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct UpdateRequest<'a> {
-            description: &'a str,
-        }
-
         let url = self.endpoint(&format!("/api/assets/{asset_id}"))?;
-        let body = UpdateRequest { description };
+        let body = serde_json::json!({ "description": description });
 
         // Repeating the same update is harmless, so one whose answer got lost is sent again.
         self.retry_transient(|| async {
-            match self
-                .send_for_asset(asset_id, |client| client.put(url.clone()).json(&body))
-                .await
-            {
+            match self.send_update(asset_id, &url, &body).await {
                 Ok((key, _)) => {
                     self.learn_writer(asset_id, key);
                     Ok(())

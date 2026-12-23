@@ -3,7 +3,7 @@
 
 use clap::Parser as _;
 use immich_analyze::{
-    args::{Args, Interface},
+    args::{Args, Interface, OverwritePolicy},
     asset_processing::{contain_panic, process_assets_with_retry_rounds},
     circuit_breaker::BreakerState,
     error::AnalysisError,
@@ -22,7 +22,7 @@ use std::{
 use uuid::Uuid;
 use wiremock::{
     Mock, MockServer, ResponseTemplate, Times,
-    matchers::{body_partial_json, method, path},
+    matchers::{body_json, body_partial_json, header, method, path},
 };
 
 const ASSET: Uuid = Uuid::from_u128(0x7001);
@@ -683,7 +683,7 @@ async fn hidden_assets_are_neither_listed_nor_waited_for() {
 async fn mount_permissions(server: &MockServer, key: &str, permissions: &[&str]) {
     Mock::given(method("GET"))
         .and(path("/api/api-keys/me"))
-        .and(wiremock::matchers::header("x-api-key", key))
+        .and(header("x-api-key", key))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(json!({ "permissions": permissions })),
         )
@@ -823,4 +823,157 @@ fn a_prompt_may_start_with_a_dash() {
         .expect("parses");
     assert_eq!(args.prompt, "- Describe it");
     assert!(args.combined);
+}
+
+/// From Immich 3.2 on, a restart asks only for the assets the policy would analyze. The one
+/// owner left in such a listing may be a partner, so it does not say whose key this is.
+#[tokio::test]
+async fn the_library_is_listed_without_the_assets_the_policy_skips() {
+    let undescribed = json!([
+        { "description": { "eq": null } },
+        { "description": { "eq": "" } }
+    ]);
+    let without_ai_block = json!([
+        { "description": { "eq": null } },
+        { "description": { "eq": "" } },
+        { "description": { "notLike": "[/AI]" } }
+    ]);
+    for (policy, conditions) in [
+        (OverwritePolicy::None, Some(undescribed)),
+        (OverwritePolicy::MissingAi, Some(without_ai_block)),
+        (OverwritePolicy::All, None),
+    ] {
+        let server = MockServer::start().await;
+        mount_search(&server, json!({ "page": 1_i32 }), page(&[], None, None), 1).await;
+        let mut filter = json!({ "trashedAt": { "eq": null } });
+        if let (Some(any_of), Some(fields)) = (&conditions, filter.as_object_mut()) {
+            fields.insert("or".to_owned(), any_of.clone());
+        }
+        let partner = Uuid::from_u128(0xBEEF);
+        let mut asset = listed(1);
+        if let Some(fields) = asset.as_object_mut() {
+            fields.insert("ownerId".to_owned(), json!(partner));
+        }
+        let request = json!({ "size": 1000_i32, "withExif": true, "filter": filter });
+        Mock::given(method("POST"))
+            .and(path("/api/search/metadata"))
+            .and(body_json(&request))
+            .respond_with(page(&[asset], None, None))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let listing = api(&server).list_library(policy).await.expect("listed");
+        assert_eq!(listing.assets.len(), 1, "{policy:?}");
+    }
+}
+
+/// Older versions cannot filter by description: every asset is listed and checked one by one.
+#[tokio::test]
+async fn an_immich_without_cursors_lists_the_whole_library() {
+    let server = MockServer::start().await;
+    let response = ResponseTemplate::new(200).set_body_json(json!({
+        "assets": { "items": [listed(1), listed(2)], "nextPage": null }
+    }));
+    let request = json!({ "page": 1_i32, "size": 1000_i32, "withExif": true });
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_json(&request))
+        .respond_with(response)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let listing = api(&server)
+        .list_library(OverwritePolicy::None)
+        .await
+        .expect("listed");
+    assert_eq!(listing.assets.len(), 2);
+}
+
+/// With only a partner's assets left to describe, a filtered listing must not make this key look
+/// like the partner's: their assets would be written with the wrong key and logged under the
+/// wrong name.
+#[tokio::test]
+async fn a_filtered_listing_does_not_assign_a_partners_assets_to_this_key() {
+    let server = MockServer::start().await;
+    let (asset, partner) = (Uuid::from_u128(1), Uuid::from_u128(0xBEEF));
+    for key in ["mine", "partner"] {
+        let user = if key == "partner" { partner } else { ASSET };
+        Mock::given(method("GET"))
+            .and(path("/api/users/me"))
+            .and(header("x-api-key", key))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "id": user, "name": key })),
+            )
+            .mount(&server)
+            .await;
+    }
+    mount_search(&server, json!({ "page": 1_i32 }), page(&[], None, None), 1).await;
+    let left = json!({ "id": asset, "thumbhash": "x", "ownerId": partner });
+    mount_search(
+        &server,
+        json!({ "filter": {} }),
+        page(&[left], None, None),
+        2,
+    )
+    .await;
+
+    let keys = ["mine".to_owned(), "partner".to_owned()];
+    let provider = ApiProvider::new(&server.uri(), &keys).expect("valid");
+    provider.resolve_key_names().await;
+    provider
+        .list_library(OverwritePolicy::None)
+        .await
+        .expect("listed");
+    assert_eq!(
+        provider.asset_owner_label(&asset).as_deref(),
+        Some("partner")
+    );
+}
+
+/// Immich 5 is to drop `PUT`; Immich 2 has no `PATCH`, and some proxies block it.
+#[tokio::test]
+async fn updates_use_patch_and_fall_back_to_put_once() {
+    let route = format!("/api/assets/{ASSET}");
+    let write_twice = async |server: &MockServer| {
+        let provider = ApiProvider::new(&server.uri(), &["key".to_owned()]).expect("valid");
+        for _ in 0_u8..2 {
+            provider
+                .update_description(&ASSET, "text")
+                .await
+                .expect("written");
+        }
+    };
+
+    let current = MockServer::start().await;
+    mount(&current, "PATCH", &route, asset_body(None), 2).await;
+    mount(&current, "PUT", &route, asset_body(None), 0).await;
+    write_twice(&current).await;
+
+    for refusal in [
+        maintenance("PATCH"),
+        ResponseTemplate::new(405),
+        ResponseTemplate::new(501),
+        ResponseTemplate::new(403).set_body_raw("<html>Blocked</html>", "text/html"),
+    ] {
+        let old = MockServer::start().await;
+        mount(&old, "PATCH", &route, refusal, 1).await;
+        mount(&old, "PUT", &route, asset_body(None), 2).await;
+        write_twice(&old).await;
+    }
+}
+
+/// A refusal by Immich itself (here a missing permission) is not about the method.
+#[tokio::test]
+async fn a_refused_update_is_not_sent_twice() {
+    let server = MockServer::start().await;
+    let route = format!("/api/assets/{ASSET}");
+    let denied = ResponseTemplate::new(403)
+        .set_body_json(json!({ "message": "Missing required permission: asset.update" }));
+    mount(&server, "PATCH", &route, denied, 1).await;
+    mount(&server, "PUT", &route, asset_body(None), 0).await;
+    let result = api(&server).update_description(&ASSET, "text").await;
+    assert!(
+        matches!(result, Err(AnalysisError::HttpError { .. })),
+        "{result:?}"
+    );
 }

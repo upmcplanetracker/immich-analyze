@@ -252,7 +252,10 @@ async fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         run_monitor_mode(args, immich_api_provider, host_manager, start).await;
         Ok(())
     } else {
-        let assets = immich_api_provider.get_assets().await?;
+        let assets = immich_api_provider
+            .list_library(args.effective_overwrite_policy())
+            .await?
+            .assets;
         run_batch_mode(
             args,
             &immich_api_provider,
@@ -283,7 +286,9 @@ async fn run_combined_mode(
     // listing below covers everything before this point, so a saved resume point is not
     // needed here (combined mode still saves one, for a later switch to monitor mode).
     let started = immich_api_provider.server_now();
-    let listing = immich_api_provider.list_assets(None).await?;
+    let listing = immich_api_provider
+        .list_library(args.effective_overwrite_policy())
+        .await?;
     let slots = Slots::new(args.max_concurrent);
     let checkpoint = persistence.checkpoint;
     let start = StartState {
