@@ -253,8 +253,10 @@ fn description_conditions(policy: OverwritePolicy) -> Option<Value> {
         OverwritePolicy::All => None,
         OverwritePolicy::None => Some(serde_json::json!([none, empty])),
         OverwritePolicy::MissingAi => {
-            let no_ai_block = serde_json::json!({ "description": { "notLike": "[/AI]" } });
-            Some(serde_json::json!([none, empty, no_ai_block]))
+            // A block needs both ends; text cut off at either one is analyzed again.
+            let no_start = serde_json::json!({ "description": { "notLike": "[AI]" } });
+            let no_end = serde_json::json!({ "description": { "notLike": "[/AI]" } });
+            Some(serde_json::json!([none, empty, no_start, no_end]))
         }
     }
 }
@@ -265,7 +267,8 @@ enum PagePosition {
     /// Page number, the only way before Immich 3.2. The server skips `(page - 1) * size` assets,
     /// so assets deleted while the listing runs move others onto a page already read.
     Number(usize),
-    /// After the asset the cursor stands for (`None`: from the start), unaffected by deletions.
+    /// Where the cursor points (`None`: from the start). From Immich 4 on that is an asset, so
+    /// deletions change nothing; in 3.2 to 3.4 it is an offset, as with page numbers.
     Cursor(Option<String>),
 }
 
@@ -495,6 +498,43 @@ struct MyUser {
     is_admin: bool,
 }
 
+/// The version of an Immich server, from `GET /api/server/version`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+pub struct ImmichVersion {
+    pub major: u32,
+    pub minor: u32,
+    #[serde(default)]
+    pub patch: u32,
+}
+
+impl ImmichVersion {
+    /// First version with the new API: search conditions in `filter` with cursors, and updates
+    /// with `PATCH` instead of `PUT`. Immich 5 is to drop the old one.
+    const NEW_API: Self = Self::new(3, 2);
+    /// Older versions work, but get a note in the log.
+    const CURRENT: Self = Self::new(4, 0);
+
+    const fn new(major: u32, minor: u32) -> Self {
+        Self {
+            major,
+            minor,
+            patch: 0,
+        }
+    }
+
+    /// Whether this version is used with the new API.
+    #[must_use]
+    pub fn has_new_api(self) -> bool {
+        self >= Self::NEW_API
+    }
+}
+
+impl std::fmt::Display for ImmichVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
 /// Response of `GET /api/api-keys/me` (only the field used).
 #[derive(Debug, Deserialize)]
 struct MyApiKey {
@@ -608,10 +648,17 @@ pub struct ApiProvider {
     ping_seen: Arc<AtomicBool>,
     /// Whether the current outage has been logged, so waiting requests do not all log it.
     outage_reported: Arc<AtomicBool>,
-    /// Whether Immich lists by cursor (3.2 or newer), learned from its first listing.
+    /// Immich's version as last logged, see [`Self::detect_version`].
+    version: Arc<Mutex<Option<ImmichVersion>>>,
+    /// Whether the version has to be read again before the next listing: Immich was away or a
+    /// listing failed, so it may have been updated.
+    version_stale: Arc<AtomicBool>,
+    /// Whether an unreadable version has been reported (logged once).
+    version_failure_reported: Arc<AtomicBool>,
+    /// Whether Immich lists by cursor (3.2 or newer), from its version or its first listing.
     lists_by_cursor: Arc<AtomicBool>,
-    /// Whether descriptions are written with `PUT` instead of `PATCH`, see
-    /// [`Self::update_description`].
+    /// Whether descriptions are written with `PUT` instead of `PATCH`, from Immich's version or
+    /// the last update, see [`Self::update_description`].
     updates_with_put: Arc<AtomicBool>,
     /// Keys (by index) that lack a permission in [`REQUIRED_PERMISSIONS`], filled by
     /// [`Self::check_key_permissions`]. Their assets are left out of every listing.
@@ -725,6 +772,9 @@ impl ApiProvider {
             retry_base: None,
             ping_seen: Arc::default(),
             outage_reported: Arc::default(),
+            version: Arc::default(),
+            version_stale: Arc::default(),
+            version_failure_reported: Arc::default(),
             lists_by_cursor: Arc::default(),
             updates_with_put: Arc::default(),
             unusable_keys: Arc::default(),
@@ -788,6 +838,7 @@ impl ApiProvider {
             checks = checks.saturating_add(1);
             sleep_with_heartbeat(exponential(base, checks, MAX_RETRY_WAIT)).await;
             if self.ping().await.is_ok() {
+                self.version_stale.store(true, Ordering::Relaxed);
                 if self.outage_reported.swap(false, Ordering::Relaxed) {
                     info!("Immich is answering again");
                 }
@@ -828,20 +879,101 @@ impl ApiProvider {
         Err(last_err)
     }
 
-    /// Whether `GET /api/server/config` reports maintenance mode. `false` when it cannot be read
-    /// (older servers do not have the field).
+    /// Whether Immich reports maintenance mode; `false` when that cannot be read.
+    ///
+    /// `/api/server/config` is deprecated since 3.2, and its replacement is not served in
+    /// maintenance mode, so the status route (since 2.5) is asked first.
     async fn in_maintenance_mode(&self, client: &Client) -> bool {
-        let Ok(url) = self.endpoint("/api/server/config") else {
-            return false;
+        for (path, field) in [
+            ("/api/admin/maintenance/status", "active"),
+            ("/api/server/config", "maintenanceMode"),
+        ] {
+            let Ok(url) = self.endpoint(path) else {
+                return false;
+            };
+            let reply = client.get(url).send().await;
+            mark_activity();
+            let Ok(response) = reply else {
+                continue;
+            };
+            if let Ok(answer) = response.json::<Value>().await
+                && let Some(active) = answer.get(field).and_then(Value::as_bool)
+            {
+                return active;
+            }
+        }
+        false
+    }
+
+    /// Reads Immich's version, selects the API that fits it, and logs both when they are new.
+    ///
+    /// The version only decides what is tried first. How Immich answers has the last word (see
+    /// [`Self::list_assets_for_key`] and [`Self::send_update`]), so a version that cannot be
+    /// read, or an update while this runs, does no harm.
+    pub async fn detect_version(&self) {
+        self.version_stale.store(false, Ordering::Relaxed);
+        let version = match self.read_version().await {
+            Ok(version) => version,
+            Err(error) => {
+                if self.lock_version().is_some()
+                    || self.version_failure_reported.swap(true, Ordering::Relaxed)
+                {
+                    debug!("Could not read Immich's version again ({error})");
+                } else {
+                    warn!(
+                        "Could not read Immich's version ({error}); finding out the API from its answers"
+                    );
+                }
+                return;
+            }
         };
-        let reply = client.get(url).send().await;
-        mark_activity();
-        let Ok(response) = reply else {
-            return false;
-        };
-        response.json::<Value>().await.is_ok_and(|config| {
-            config.get("maintenanceMode").and_then(Value::as_bool) == Some(true)
-        })
+        if self.lock_version().replace(version) == Some(version) {
+            return;
+        }
+        let new_api = version.has_new_api();
+        self.lists_by_cursor.store(new_api, Ordering::Relaxed);
+        self.updates_with_put.store(!new_api, Ordering::Relaxed);
+        info!(
+            "Immich {version}: using the {}",
+            if new_api {
+                "new API (3.2 and later: filter search, PATCH)"
+            } else {
+                "old API (before 3.2: page search, PUT)"
+            }
+        );
+        if version < ImmichVersion::CURRENT {
+            info!(
+                "Note: Immich {version} is older than version {}; consider updating it",
+                ImmichVersion::CURRENT.major
+            );
+        }
+    }
+
+    /// Asks `GET /api/server/version`, which needs no permission, with each key until one works.
+    async fn read_version(&self) -> Result<ImmichVersion, String> {
+        let url = self
+            .endpoint("/api/server/version")
+            .map_err(|err| err.user_message())?;
+        let mut last_err = String::new();
+        for client in &self.clients {
+            let reply = client.get(url.clone()).send().await;
+            mark_activity();
+            match reply {
+                Ok(response) if response.status().is_success() => {
+                    match response.json::<ImmichVersion>().await {
+                        Ok(version) => return Ok(version),
+                        Err(err) => last_err = format_error_chain(&err),
+                    }
+                }
+                Ok(response) => last_err = format!("HTTP {}", response.status()),
+                Err(err) => last_err = format_error_chain(&err),
+            }
+        }
+        Err(last_err)
+    }
+
+    fn lock_version(&self) -> MutexGuard<'_, Option<ImmichVersion>> {
+        self.version.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Records Immich's clock from a response's `Date` header (one-second resolution).
@@ -1428,6 +1560,9 @@ impl ApiProvider {
         policy: OverwritePolicy,
     ) -> Result<AssetListing, AnalysisError> {
         let search_url = self.endpoint("/api/search/metadata")?;
+        if self.version_stale.load(Ordering::Relaxed) {
+            self.detect_version().await;
+        }
 
         let mut listing = AssetListing::default();
         let mut seen: HashSet<Uuid> = HashSet::new();
@@ -1491,6 +1626,7 @@ impl ApiProvider {
                     }
                 }
                 Err(err) => {
+                    self.version_stale.store(true, Ordering::Relaxed);
                     warn!(
                         "{}",
                         rust_i18n::t!(
@@ -1545,8 +1681,8 @@ impl ApiProvider {
 
     /// Fully paginates `POST /api/search/metadata` for one key, by cursor where Immich has them.
     ///
-    /// Whether it does shows in the first answer to a request by page number, which is then
-    /// repeated by cursor (once per run, see [`Self::lists_by_cursor`]). Hidden assets, the video
+    /// Its version tells (see [`Self::detect_version`]). Without one it shows in the first answer
+    /// to a request by page number, which is then repeated by cursor. Hidden assets, the video
     /// halves of Live Photos, are left out: Immich never makes a thumbnail for them.
     async fn list_assets_for_key(
         &self,
@@ -1861,8 +1997,9 @@ impl ApiProvider {
     /// Updates the description for an asset.
     ///
     /// Calls `PATCH /api/assets/{id}` (requires `asset.update` permission), or `PUT` when that is
-    /// refused: Immich has `PATCH` since 3.0 and plans to drop `PUT` in 5. The one that worked is
-    /// used first from then on.
+    /// refused: Immich has `PATCH` since 3.0 (documented since 4.0) and plans to drop `PUT` in 5.
+    /// Immich's version decides which goes first (see [`Self::detect_version`]), and then the one
+    /// that worked.
     /// Tries the asset's owner key first, then the other keys; the key that succeeds is
     /// remembered as the owner's key.
     ///

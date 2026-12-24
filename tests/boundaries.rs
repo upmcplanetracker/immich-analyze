@@ -836,6 +836,7 @@ async fn the_library_is_listed_without_the_assets_the_policy_skips() {
     let without_ai_block = json!([
         { "description": { "eq": null } },
         { "description": { "eq": "" } },
+        { "description": { "notLike": "[AI]" } },
         { "description": { "notLike": "[/AI]" } }
     ]);
     for (policy, conditions) in [

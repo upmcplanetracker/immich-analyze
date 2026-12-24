@@ -205,7 +205,8 @@ Other safeguards at the edges:
 - **Failed assets get more chances.** After the library pass, assets that failed for a reason that may pass (a server error, an empty answer from the model, an AI host that refuses requests for a while) are tried up to three more times, after 1, 5 and 15 minutes. In `batch` mode the app exits after that.
 - **Doubtful answers never overwrite.** If Immich's answer for an asset can't be read or is about something else, the asset counts as failed. It is not treated as having no description.
 - **One instance per state directory.** A second one stops at startup instead of analyzing the same assets.
-- **Deletions don't hide other assets.** From Immich 3.2 on, the library is listed with cursors, so assets deleted while the listing runs don't shift others out of it. Older versions list by page number, where an asset can be missed that way until the next library pass.
+- **The API follows Immich's version.** From Immich 3.2 on, the new API is used (searches with `filter` and cursors, updates with `PATCH`), because Immich 5 is to drop the old one (page numbers, `PUT`); older servers get the old one. The log names the version and the API at startup and after an Immich update, and suggests an update if Immich is older than version 4. If the version can't be read, Immich's answers decide.
+- **Deletions don't hide other assets.** From Immich 4 on, assets deleted while the library is being listed don't shift others out of the list. In older versions an asset can be missed that way until the next library pass.
 - **Live Photos are described once.** Immich keeps their video half as a hidden asset without a thumbnail; it is left out.
 
 ## API key permissions
