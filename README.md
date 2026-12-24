@@ -41,6 +41,7 @@ Invalid settings (a misspelled switch value, a non-number, a `0` where at least 
 
 Everything else is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 
+- [Changes from original repo](docs/CONFIGURATION.md#changes-from-original-repo)
 - [How it works and operating modes](docs/CONFIGURATION.md#how-it-works)
 - [Install: Podman Quadlet, Compose, building from source](docs/CONFIGURATION.md#install)
 - [Restarts, state and clocks](docs/CONFIGURATION.md#restarts-state-and-clocks)

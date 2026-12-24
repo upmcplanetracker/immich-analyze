@@ -2,9 +2,35 @@
 
 Everything beyond the quick start. [Back to the README](../README.md).
 
-## How it differs from upstream
+## Changes from original repo
 
-The fork started from upstream 0.6.1 in November 2026 and has been changed significantly since. The changes cover multi-user (multiple API key) support, keeping human-written descriptions, reliability (retries, circuit breakers, clean shutdown), progress logging, optional Immich notifications, and the container image. Nix support and the Russian localization were removed. This README describes the fork as it is now. For the details of each change, see the [commit history](https://github.com/upmcplanetracker/immich-analyze/commits/main), and for versions, see the [tags](https://github.com/upmcplanetracker/immich-analyze/tags) (`immich-analyze --version` shows the version you are running).
+Compared on **December 24, 2026** with [timasoft/immich-analyze](https://github.com/timasoft/immich-analyze) at `b23327a` (December 20, 2026, v0.8.0). This fork started from v0.6.1 in November 2026 and has been developed separately since, so both have things the other lacks.
+
+| | Original | This fork |
+|---|---|---|
+| Immich API | Page-number search and `PUT`, which Immich 5 is to drop | Picked by Immich's version, ready for Immich 5 |
+| Several API keys | Every key is tried in the same order; one failing key stops the whole listing | Requests go to the owner's key first; a failing key doesn't affect the others; logs name the owner |
+| Already described assets | Each one is looked up on every start | Not even listed (Immich 3.2+) |
+| Failing AI hosts | Left out for a fixed time | Circuit breakers with growing pauses; honors `Retry-After` |
+| Immich outages, maintenance mode | The asset fails, and a finished answer is lost; in maintenance mode assets count as missing | Waited out, keeping the finished answer |
+| Restarts in monitor-only mode | Uploads made while it was stopped are missed | Continues where it stopped; waits for late thumbnails |
+| `missing-ai` with a human caption | Caption is replaced unless `PRESERVE_HUMAN` is set | Caption is always kept |
+| Image sent to the model | `preview` by default | `thumbnail` by default (faster) |
+| Long tag lists in the prompt | Sent in full | Limited (`IMMICH_ANALYZE_LIMIT_TAGS`) |
+| Logs | Mixed: some lines without a time or level | Time and level on every line, optional heartbeat |
+| Immich bell notifications | No | Optional |
+
+**Only in the original:**
+
+| Feature | What it does | Settings |
+|---|---|---|
+| [On-demand HTTP API](https://github.com/timasoft/immich-analyze/blob/main/docs/api-mode.md) | Another program sends asset IDs or Immich links to `POST /analyze` (with a token) and gets the descriptions back. Can run next to the batch pass and the monitor. | `--api`, `IMMICH_ANALYZE_API_*`, `IMMICH_ANALYZE_QUEUE_CAPACITY` |
+| Wait for Smart Search | Pauses analysis while Immich's Smart Search queue has work, for when both share a GPU. Needs an API key with `job.read`. For what this fork does instead, see [Failing hosts and shared GPUs](#failing-hosts-and-shared-gpus). | `IMMICH_ANALYZE_WAIT_FOR_SMART_SEARCH`, `IMMICH_ANALYZE_SMART_SEARCH_*` |
+| Russian messages | Interface language, English or Russian. Removed here. | `IMMICH_ANALYZE_LANG` |
+| Nix | Flake to build and run it. Removed here. | |
+| crates.io | `cargo install immich-analyze` installs the original. This fork installs from GitHub (see [Other ways to run it](#other-ways-to-run-it)). | |
+
+For every single change, see the [commit history](https://github.com/upmcplanetracker/immich-analyze/commits/main); `immich-analyze --version` shows the version you are running.
 
 ## How it works
 
@@ -205,7 +231,8 @@ Other safeguards at the edges:
 - **Failed assets get more chances.** After the library pass, assets that failed for a reason that may pass (a server error, an empty answer from the model, an AI host that refuses requests for a while) are tried up to three more times, after 1, 5 and 15 minutes. In `batch` mode the app exits after that.
 - **Doubtful answers never overwrite.** If Immich's answer for an asset can't be read or is about something else, the asset counts as failed. It is not treated as having no description.
 - **One instance per state directory.** A second one stops at startup instead of analyzing the same assets.
-- **Deletions don't hide other assets.** From Immich 3.2 on, the library is listed with cursors, so assets deleted while the listing runs don't shift others out of it. Older versions list by page number, where an asset can be missed that way until the next library pass.
+- **The API follows Immich's version.** From Immich 3.2 on, the new API is used (searches with `filter` and cursors, updates with `PATCH`), because Immich 5 is to drop the old one (page numbers, `PUT`); older servers get the old one. The log names the version and the API at startup and after an Immich update, and suggests an update if Immich is older than version 4. If the version can't be read, Immich's answers decide.
+- **Deletions don't hide other assets.** From Immich 4 on, assets deleted while the library is being listed don't shift others out of the list. In older versions an asset can be missed that way until the next library pass.
 - **Live Photos are described once.** Immich keeps their video half as a hidden asset without a thumbnail; it is left out.
 
 ## API key permissions

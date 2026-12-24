@@ -166,6 +166,7 @@ async fn run(args: &Args) -> Result<(), Box<dyn Error>> {
                 key_count = args.immich_api_keys.len().to_string()
             )
         );
+        provider.detect_version().await;
         provider.resolve_key_names().await;
         provider.check_key_permissions().await?;
         if args.immich_notifications && !args.monitor {
