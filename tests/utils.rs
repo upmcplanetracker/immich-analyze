@@ -1,7 +1,8 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
+use clap::Parser as _;
 use immich_analyze::{
-    args::{Interface, OverwritePolicy},
+    args::{Args, Interface, OverwritePolicy},
     error::AnalysisError,
     host_manager::ImageAnalysisResult,
     immich_api::ApiProvider,
@@ -10,6 +11,7 @@ use immich_analyze::{
         build_final_description, check_overwrite_policy, classify_provider_message, closest_name,
         default_headers, extract_blocked_reason, format_error_chain, get_ai_block_pattern,
         human_text, image_bytes_to_png_base64, is_model_served, merge_ai_block,
+        redact_url_credentials, validate_args,
     },
 };
 use reqwest::{StatusCode, header::USER_AGENT};
@@ -490,4 +492,40 @@ fn health_stale_limit_covers_one_ai_request() {
     use immich_analyze::health::stale_after;
     assert_eq!(stale_after(30), 120);
     assert_eq!(stale_after(300), 360);
+}
+
+#[test]
+fn url_logins_are_masked_in_log_lines() {
+    assert_eq!(
+        redact_url_credentials(
+            "request to: http://me:hu@nter2@ollama:11434/api/chat, https://k@b/"
+        ),
+        "request to: http://[redacted]@ollama:11434/api/chat, https://[redacted]@b/"
+    );
+    for harmless in [
+        "http://ollama:11434/a@b",
+        "mail me@example.com",
+        "see a://b c@d",
+    ] {
+        assert_eq!(redact_url_credentials(harmless), harmless);
+    }
+}
+
+#[test]
+fn a_mistyped_address_is_reported_without_its_login() {
+    let mut args = Args::parse_from(["immich-analyze"]);
+    args.hosts = vec!["me:hunter2@ollama:11434".to_owned()];
+    let error = validate_args(&args).expect_err("not a URL").to_string();
+    assert!(
+        error.contains("ollama:11434") && !error.contains("hunter2"),
+        "{error}"
+    );
+
+    let error = ApiProvider::new("ftp://me:hunter2@immich", &["key".to_owned()])
+        .expect_err("not http")
+        .user_message();
+    assert!(
+        error.contains("immich") && !error.contains("hunter2"),
+        "{error}"
+    );
 }

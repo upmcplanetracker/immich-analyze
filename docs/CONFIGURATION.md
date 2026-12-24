@@ -4,7 +4,7 @@ Everything beyond the quick start. [Back to the README](../README.md).
 
 ## Changes from original repo
 
-Compared on **December 24, 2026** with [timasoft/immich-analyze](https://github.com/timasoft/immich-analyze) at `b23327a` (December 20, 2026, v0.8.0). The fork's version is **v1.5.5**; the two number their versions separately. This fork started from v0.6.1 in November 2026 and has been developed separately since, so both have things the other lacks.
+Compared on **December 24, 2026** with [timasoft/immich-analyze](https://github.com/timasoft/immich-analyze) at `b23327a` (December 20, 2026, v0.8.0). The fork's version is **v1.5.6**; the two number their versions separately. This fork started from v0.6.1 in November 2026 and has been developed separately since, so both have things the other lacks.
 
 | | Original | This fork |
 |---|---|---|
@@ -19,6 +19,7 @@ Compared on **December 24, 2026** with [timasoft/immich-analyze](https://github.
 | Image sent to the model | `preview` by default | `thumbnail` by default (faster) |
 | Long tag lists in the prompt | Sent in full | Limited (`IMMICH_ANALYZE_LIMIT_TAGS`) |
 | Logs | Mixed: some lines without a time or level | Time and level on every line, optional heartbeat |
+| Secrets | In v0.6.1, where this fork started: the Immich key goes along when Immich's address redirects to another host | Never sent to another host; a login in an AI host's URL is masked in the logs |
 | Immich bell notifications | No | Optional |
 
 **Only in the original:**
@@ -144,7 +145,7 @@ Values are checked at startup, and a value that can't be understood stops the co
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `IMMICH_API_URL` | Immich address, e.g. `http://immich-server:2283`. A path prefix such as `https://example.com/immich` is kept, and a trailing `/api` is ignored | required |
+| `IMMICH_API_URL` | Immich address, e.g. `http://immich-server:2283`. A path prefix such as `https://example.com/immich` is kept, and a trailing `/api` is ignored. If it redirects to another host, use that address: the API key is not sent there | required |
 | `IMMICH_API_KEY` | API key, or several separated by commas (one per user, see [Several users](#several-users)) | required |
 | `IMMICH_ANALYZE_IMMICH_TIMEOUT` | Seconds allowed for each Immich request, including thumbnail downloads | `60` |
 | `IMMICH_ANALYZE_WAIT_FOR_IMMICH` | Wait for Immich to come up at startup | `true` |
@@ -156,7 +157,7 @@ Values are checked at startup, and a value that can't be understood stops the co
 | Variable | Meaning | Default |
 |---|---|---|
 | `IMMICH_ANALYZE_INTERFACE` | `ollama`, `llamacpp` or `openrouter` | `ollama` |
-| `IMMICH_ANALYZE_HOSTS` | AI host URLs, separated by commas. If one fails, the others take over | `http://localhost:11434`, or `https://openrouter.ai/api` for OpenRouter |
+| `IMMICH_ANALYZE_HOSTS` | AI host URLs, separated by commas. If one fails, the others take over. A login (`http://user:password@host`) is masked in the logs | `http://localhost:11434`, or `https://openrouter.ai/api` for OpenRouter |
 | `IMMICH_ANALYZE_API_KEY` | Key for a llama.cpp server with authentication, or for OpenRouter (`sk-or-…`) | none |
 | `IMMICH_ANALYZE_MODEL_NAME` | Model name | `qwen3-vl:4b-thinking-q4_K_M` |
 | `IMMICH_ANALYZE_PROMPT` | The prompt (default below) | see below |

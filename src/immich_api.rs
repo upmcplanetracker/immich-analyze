@@ -3,7 +3,7 @@ use crate::{
     circuit_breaker::exponential,
     error::{AnalysisError, Subject},
     health::{mark_activity, sleep_with_heartbeat},
-    utils::{default_headers, format_error_chain},
+    utils::{default_headers, format_error_chain, without_login},
 };
 use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -11,6 +11,7 @@ use log::{debug, error, info, warn};
 use reqwest::{
     Client, Method, RequestBuilder, Response, StatusCode,
     header::{CONTENT_TYPE, DATE, HeaderValue},
+    redirect,
 };
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::Value;
@@ -461,6 +462,35 @@ fn is_web_page(response: &Response) -> bool {
         .is_some_and(|content_type| content_type.starts_with("text/html"))
 }
 
+/// Longest chain of redirects followed; reqwest's own limit.
+const MAX_REDIRECTS: usize = 10;
+
+/// Follows a redirect only to the same host, never from https back to http, and never a 303.
+///
+/// On the way to another host reqwest drops `Authorization` and `Cookie`, but not the
+/// `x-api-key` header: the key would go to whatever host Immich's address redirects to. After a
+/// 303 it repeats an update as a `GET` without its body, whose success would count as saved.
+fn same_host_redirects() -> redirect::Policy {
+    redirect::Policy::custom(|attempt| {
+        let safe = attempt.previous().last().is_some_and(|from| {
+            from.host_str() == attempt.url().host_str()
+                && (from.scheme() != "https" || attempt.url().scheme() == "https")
+        });
+        if safe
+            && attempt.status() != StatusCode::SEE_OTHER
+            && attempt.previous().len() <= MAX_REDIRECTS
+        {
+            attempt.follow()
+        } else {
+            // Only the origin: a path or query could hold something private.
+            let target = attempt.url().origin().ascii_serialization();
+            attempt.error(format!(
+                "Immich's address redirects to {target}; set IMMICH_API_URL to the final address"
+            ))
+        }
+    })
+}
+
 /// The failure for an answer that did not come from Immich's API: like a failed connection, it
 /// says nothing about the asset and may pass.
 fn not_immich(asset_id: Option<Uuid>, status: StatusCode, body: &str) -> AnalysisError {
@@ -717,7 +747,8 @@ impl ApiProvider {
             .filter(|url| matches!(url.scheme(), "http" | "https"))
             .ok_or_else(|| AnalysisError::InvalidConfig {
                 error: format!(
-                    "The Immich address {base_url_str:?} is not a URL starting with http:// or https://"
+                    "The Immich address {:?} is not a URL starting with http:// or https://",
+                    without_login(base_url_str)
                 ),
             })?;
         // Immich's own tools take the address with `/api`; here every endpoint adds it.
@@ -738,12 +769,15 @@ impl ApiProvider {
             .iter()
             .map(|api_key| {
                 let mut headers = default_headers();
-                let header_value =
+                let mut header_value =
                     HeaderValue::from_str(api_key).map_err(|_| AnalysisError::InvalidApiKey)?;
+                // Debug output of the headers then shows "Sensitive".
+                header_value.set_sensitive(true);
                 headers.insert("x-api-key", header_value);
 
                 Client::builder()
                     .default_headers(headers)
+                    .redirect(same_host_redirects())
                     .timeout(timeout)
                     .build()
                     .map_err(|err| AnalysisError::HttpClientError {
