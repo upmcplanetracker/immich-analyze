@@ -12,7 +12,7 @@ Compared on **December 24, 2026** with [timasoft/immich-analyze](https://github.
 | Several API keys | Every key is tried in the same order; one failing key stops the whole listing | Requests go to the owner's key first; a failing key doesn't affect the others; logs name the owner |
 | Already described assets | Each one is looked up on every start | Not even listed (Immich 3.2+) |
 | Failing AI hosts | Left out for a fixed time | Circuit breakers with growing pauses; honors `Retry-After` |
-| Immich outages, maintenance mode | Retried from the start, running the model again; in maintenance mode assets count as missing | Waited out, keeping the finished answer |
+| Immich outages, maintenance mode | The asset fails, and a finished answer is lost; in maintenance mode assets count as missing | Waited out, keeping the finished answer |
 | Restarts in monitor-only mode | Uploads made while it was stopped are missed | Continues where it stopped; waits for late thumbnails |
 | `missing-ai` with a human caption | Caption is replaced unless `PRESERVE_HUMAN` is set | Caption is always kept |
 | Image sent to the model | `preview` by default | `thumbnail` by default (faster) |
