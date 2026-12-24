@@ -21,9 +21,14 @@ Compared on **December 24, 2026** with [timasoft/immich-analyze](https://github.
 | Immich bell notifications | No | Optional |
 
 **Only in the original:**
-- HTTP API mode, to have single assets described on demand (`--api`)
-- pausing while Immich's Smart Search is busy (`--wait-for-smart-search`)
-- Nix support and Russian messages, which this fork removed
+
+| Feature | What it does | Settings |
+|---|---|---|
+| [On-demand HTTP API](https://github.com/timasoft/immich-analyze/blob/main/docs/api-mode.md) | Another program sends asset IDs or Immich links to `POST /analyze` (with a token) and gets the descriptions back. Can run next to the batch pass and the monitor. | `--api`, `IMMICH_ANALYZE_API_*`, `IMMICH_ANALYZE_QUEUE_CAPACITY` |
+| Wait for Smart Search | Pauses analysis while Immich's Smart Search queue has work, for when both share a GPU. Needs an API key with `job.read`. For what this fork does instead, see [Failing hosts and shared GPUs](#failing-hosts-and-shared-gpus). | `IMMICH_ANALYZE_WAIT_FOR_SMART_SEARCH`, `IMMICH_ANALYZE_SMART_SEARCH_*` |
+| Russian messages | Interface language, English or Russian. Removed here. | `IMMICH_ANALYZE_LANG` |
+| Nix | Flake to build and run it. Removed here. | |
+| crates.io | `cargo install immich-analyze` installs the original. This fork installs from GitHub (see [Other ways to run it](#other-ways-to-run-it)). | |
 
 For every single change, see the [commit history](https://github.com/upmcplanetracker/immich-analyze/commits/main); `immich-analyze --version` shows the version you are running.
 
