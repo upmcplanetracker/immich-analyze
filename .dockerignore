@@ -3,5 +3,6 @@
 !Cargo.toml
 !Cargo.lock
 !entrypoint.sh
+!LICENSE
 !locales/
 !src/

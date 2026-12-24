@@ -58,6 +58,8 @@ RUN mkdir -p /state && chown 10001:10001 /state
 # Owned by root and not writable by the runtime user.
 COPY --from=builder --chmod=0755 /app/target/release/immich-analyze /usr/local/bin/
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/
+# The GPL requires its text to ship with every copy.
+COPY --chmod=0644 LICENSE /usr/share/licenses/immich-analyze/LICENSE
 
 ENV IMMICH_ANALYZE_HEALTH_PORT=3000
 # A port of 0 disables the health server, so the check passes in that case.

@@ -4,10 +4,11 @@ Everything beyond the quick start. [Back to the README](../README.md).
 
 ## Changes from original repo
 
-Compared on **December 24, 2026** with [timasoft/immich-analyze](https://github.com/timasoft/immich-analyze) at `b23327a` (December 20, 2026, v0.8.0). This fork started from v0.6.1 in November 2026 and has been developed separately since, so both have things the other lacks.
+Compared on **December 24, 2026** with [timasoft/immich-analyze](https://github.com/timasoft/immich-analyze) at `b23327a` (December 20, 2026, v0.8.0). The fork's version is **v1.5.5**; the two number their versions separately. This fork started from v0.6.1 in November 2026 and has been developed separately since, so both have things the other lacks.
 
 | | Original | This fork |
 |---|---|---|
+| License | GPL-3.0-or-later | GPL-3.0-or-later (the GPL requires the same license) |
 | Immich API | Page-number search and `PUT`, which Immich 5 is to drop | Picked by Immich's version, ready for Immich 5 |
 | Several API keys | Every key is tried in the same order; one failing key stops the whole listing | Requests go to the owner's key first; a failing key doesn't affect the others; logs name the owner |
 | Already described assets | Each one is looked up on every start | Not even listed (Immich 3.2+) |

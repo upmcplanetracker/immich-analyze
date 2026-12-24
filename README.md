@@ -51,7 +51,7 @@ Everything else is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 
 ## License
 
-[GPL-3.0-or-later](LICENSE), the same license as the original project.
+[GPL-3.0-or-later](LICENSE), for both the original code (© timasoft and contributors) and the changes made here since November 2026. The GPL requires a fork to keep the same license.
 
 ## Hobby project
 
