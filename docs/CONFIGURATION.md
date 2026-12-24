@@ -2,9 +2,30 @@
 
 Everything beyond the quick start. [Back to the README](../README.md).
 
-## How it differs from upstream
+## Changes from original repo
 
-The fork started from upstream 0.6.1 in November 2026 and has been changed significantly since. The changes cover multi-user (multiple API key) support, keeping human-written descriptions, reliability (retries, circuit breakers, clean shutdown), progress logging, optional Immich notifications, and the container image. Nix support and the Russian localization were removed. This README describes the fork as it is now. For the details of each change, see the [commit history](https://github.com/upmcplanetracker/immich-analyze/commits/main), and for versions, see the [tags](https://github.com/upmcplanetracker/immich-analyze/tags) (`immich-analyze --version` shows the version you are running).
+Compared on **December 24, 2026** with [timasoft/immich-analyze](https://github.com/timasoft/immich-analyze) at `b23327a` (December 20, 2026, v0.8.0). This fork started from v0.6.1 in November 2026 and has been developed separately since, so both have things the other lacks.
+
+| | Original | This fork |
+|---|---|---|
+| Immich API | Page-number search and `PUT`, which Immich 5 is to drop | Picked by Immich's version, ready for Immich 5 |
+| Several API keys | Every key is tried in the same order; one failing key stops the whole listing | Requests go to the owner's key first; a failing key doesn't affect the others; logs name the owner |
+| Already described assets | Each one is looked up on every start | Not even listed (Immich 3.2+) |
+| Failing AI hosts | Left out for a fixed time | Circuit breakers with growing pauses; honors `Retry-After` |
+| Immich outages, maintenance mode | Retried from the start, running the model again; in maintenance mode assets count as missing | Waited out, keeping the finished answer |
+| Restarts in monitor-only mode | Uploads made while it was stopped are missed | Continues where it stopped; waits for late thumbnails |
+| `missing-ai` with a human caption | Caption is replaced unless `PRESERVE_HUMAN` is set | Caption is always kept |
+| Image sent to the model | `preview` by default | `thumbnail` by default (faster) |
+| Long tag lists in the prompt | Sent in full | Limited (`IMMICH_ANALYZE_LIMIT_TAGS`) |
+| Logs | Mixed: some lines without a time or level | Time and level on every line, optional heartbeat |
+| Immich bell notifications | No | Optional |
+
+**Only in the original:**
+- HTTP API mode, to have single assets described on demand (`--api`)
+- pausing while Immich's Smart Search is busy (`--wait-for-smart-search`)
+- Nix support and Russian messages, which this fork removed
+
+For every single change, see the [commit history](https://github.com/upmcplanetracker/immich-analyze/commits/main); `immich-analyze --version` shows the version you are running.
 
 ## How it works
 
