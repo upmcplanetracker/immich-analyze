@@ -22,7 +22,7 @@ use std::{
 use uuid::Uuid;
 use wiremock::{
     Mock, MockServer, ResponseTemplate, Times,
-    matchers::{body_json, body_partial_json, header, method, path},
+    matchers::{any, body_json, body_partial_json, header, method, path},
 };
 
 const ASSET: Uuid = Uuid::from_u128(0x7001);
@@ -977,4 +977,61 @@ async fn a_refused_update_is_not_sent_twice() {
         matches!(result, Err(AnalysisError::HttpError { .. })),
         "{result:?}"
     );
+}
+
+/// Immich's address redirecting to another host (moved, or a login page in front of it): the
+/// API key must not go there. reqwest strips `Authorization` on the way, but not `x-api-key`.
+#[tokio::test]
+async fn the_api_key_does_not_follow_a_redirect_to_another_host() {
+    for status in [301, 302, 303, 307, 308] {
+        let elsewhere = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .expect(0)
+            .mount(&elsewhere)
+            .await;
+        // The mock servers listen on 127.0.0.1, so `localhost` is another host name.
+        let target = elsewhere.uri().replace("127.0.0.1", "localhost");
+        let immich = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("Location", format!("{target}/login?next=private")),
+            )
+            .mount(&immich)
+            .await;
+        let provider = ApiProvider::new(&immich.uri(), &["key".to_owned()]).expect("valid");
+
+        let read = provider.list_library(OverwritePolicy::None).await;
+        let error = read.expect_err("refused").user_message();
+        assert!(
+            error.contains(&target) && !error.contains("private"),
+            "{error}"
+        );
+        assert!(
+            provider.update_description(&ASSET, "text").await.is_err(),
+            "HTTP {status}"
+        );
+    }
+}
+
+/// http to https, or a path that moved, on Immich's own host.
+#[tokio::test]
+async fn a_redirect_on_the_same_host_is_followed() {
+    let server = MockServer::start().await;
+    let route = format!("/api/assets/{ASSET}");
+    let moved = ResponseTemplate::new(308).insert_header("Location", "/moved");
+    mount(&server, "PATCH", &route, moved, 1).await;
+    Mock::given(method("PATCH"))
+        .and(path("/moved"))
+        .and(header("x-api-key", "key"))
+        .respond_with(asset_body(None))
+        .expect(1)
+        .mount(&server)
+        .await;
+    ApiProvider::new(&server.uri(), &["key".to_owned()])
+        .expect("valid")
+        .update_description(&ASSET, "text")
+        .await
+        .expect("written");
 }

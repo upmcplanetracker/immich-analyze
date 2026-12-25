@@ -347,7 +347,8 @@ pub fn validate_args(args: &crate::args::Args) -> Result<(), Box<dyn Error>> {
                 .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"));
             if !is_http {
                 return Err(format!(
-                    "AI host {host:?} is not a URL starting with http:// or https://"
+                    "AI host {:?} is not a URL starting with http:// or https://",
+                    without_login(host)
                 )
                 .into());
             }
@@ -356,11 +357,36 @@ pub fn validate_args(args: &crate::args::Args) -> Result<(), Box<dyn Error>> {
     }
 }
 
+/// `text` with the user name and password of any URL in it replaced by `[redacted]`.
+///
+/// An AI host behind a proxy with a login is given as `http://user:password@host`, and host
+/// addresses are part of many log lines.
+///
+/// # Panics
+/// Panics if the constant pattern fails to compile.
+#[must_use]
+pub fn redact_url_credentials(text: &str) -> Cow<'_, str> {
+    static CREDENTIALS: OnceLock<Regex> = OnceLock::new();
+    CREDENTIALS
+        .get_or_init(|| {
+            Regex::new(r#"(?i)\b([a-z][a-z0-9+.\-]*://)[^/\s"'<>]+@"#)
+                .expect("Invalid URL credentials regex")
+        })
+        .replace_all(text, "${1}[redacted]@")
+}
+
+/// A mistyped address for an error message, without anything that could be a login.
+#[must_use]
+pub fn without_login(address: &str) -> &str {
+    address.rsplit_once('@').map_or(address, |(_, host)| host)
+}
+
 /// Initializes the global logger.
 ///
 /// Every line is prefixed with a local timestamp with UTC offset (millisecond precision),
 /// e.g. `2026-11-28 16:40:12.345 -05:00 INFO  message`. The time zone comes from `TZ` (or
 /// `/etc/localtime`), falling back to UTC. `debug`/`trace` lines also name the emitting module.
+/// Passwords in URLs are masked, see [`redact_url_credentials`].
 ///
 /// Output goes to stdout. The level filter is read from `RUST_LOG` and defaults to `info`, so
 /// the user-facing progress messages are shown without any configuration.
@@ -374,18 +400,15 @@ pub fn init_logger() {
             let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f %:z");
             let style = buf.default_level_style(record.level());
             let level = record.level();
+            let raw = record.args().to_string();
+            let message = redact_url_credentials(&raw);
             if level <= log::Level::Info {
-                writeln!(
-                    buf,
-                    "{timestamp} {style}{level:<5}{style:#} {}",
-                    record.args()
-                )
+                writeln!(buf, "{timestamp} {style}{level:<5}{style:#} {message}")
             } else {
                 writeln!(
                     buf,
-                    "{timestamp} {style}{level:<5}{style:#} [{}] {}",
-                    record.target(),
-                    record.args()
+                    "{timestamp} {style}{level:<5}{style:#} [{}] {message}",
+                    record.target()
                 )
             }
         })

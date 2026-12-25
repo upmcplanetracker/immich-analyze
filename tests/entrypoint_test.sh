@@ -98,6 +98,7 @@ expect_unset "blank settings count as unset" LOG_HEARTBEAT_MINUTES IMMICH_ANALYZ
 expect_output "blank key" 1 "must be set" IMMICH_API_URL=u IMMICH_API_KEY=" "
 expect_output "missing credentials" 1 "must be set"
 expect_output "unknown mode" 1 "must be one of" IMMICH_API_URL=u IMMICH_API_KEY=k IMMICH_ANALYZE_MODE=nope
+expect_output "AI host login is not logged" 0 "--hosts http://[redacted]@ollama:11434 --" IMMICH_API_URL=u IMMICH_API_KEY=k IMMICH_ANALYZE_HOSTS=http://me:hunter2@ollama:11434 IMMICH_ANALYZE_MODEL_NAME=m
 expect_output "outdated access mode" 1 "outdated" IMMICH_ANALYZE_DATA_ACCESS_MODE=database
 
 if ((failures > 0)); then

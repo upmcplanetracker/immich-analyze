@@ -4,7 +4,7 @@ Everything beyond the quick start. [Back to the README](../README.md).
 
 ## Changes from original repo
 
-Compared on **December 24, 2026** with [timasoft/immich-analyze](https://github.com/timasoft/immich-analyze) at `b23327a` (December 20, 2026, v0.8.0). The fork's version is **v1.5.5**; the two number their versions separately. This fork started from v0.6.1 in November 2026 and has been developed separately since, so both have things the other lacks.
+Compared on **December 24, 2026** with [timasoft/immich-analyze](https://github.com/timasoft/immich-analyze) at `b23327a` (December 20, 2026, v0.8.0). The fork's version is **v1.5.6**; the two number their versions separately. This fork started from v0.6.1 in November 2026 and has been developed separately since, so both have things the other lacks.
 
 | | Original | This fork |
 |---|---|---|
@@ -19,6 +19,7 @@ Compared on **December 24, 2026** with [timasoft/immich-analyze](https://github.
 | Image sent to the model | `preview` by default | `thumbnail` by default (faster) |
 | Long tag lists in the prompt | Sent in full | Limited (`IMMICH_ANALYZE_LIMIT_TAGS`) |
 | Logs | Mixed: some lines without a time or level | Time and level on every line, optional heartbeat |
+| Secrets | In v0.6.1, where this fork started: the Immich key goes along when Immich's address redirects to another host | Never sent to another host; a login in an AI host's URL is masked in the logs |
 | Immich bell notifications | No | Optional |
 
 **Only in the original:**
@@ -144,7 +145,7 @@ Values are checked at startup, and a value that can't be understood stops the co
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `IMMICH_API_URL` | Immich address, e.g. `http://immich-server:2283`. A path prefix such as `https://example.com/immich` is kept, and a trailing `/api` is ignored | required |
+| `IMMICH_API_URL` | Immich address, e.g. `http://immich-server:2283`. A path prefix such as `https://example.com/immich` is kept, and a trailing `/api` is ignored. If it redirects to another host, use that address: the API key is not sent there | required |
 | `IMMICH_API_KEY` | API key, or several separated by commas (one per user, see [Several users](#several-users)) | required |
 | `IMMICH_ANALYZE_IMMICH_TIMEOUT` | Seconds allowed for each Immich request, including thumbnail downloads | `60` |
 | `IMMICH_ANALYZE_WAIT_FOR_IMMICH` | Wait for Immich to come up at startup | `true` |
@@ -156,7 +157,7 @@ Values are checked at startup, and a value that can't be understood stops the co
 | Variable | Meaning | Default |
 |---|---|---|
 | `IMMICH_ANALYZE_INTERFACE` | `ollama`, `llamacpp` or `openrouter` | `ollama` |
-| `IMMICH_ANALYZE_HOSTS` | AI host URLs, separated by commas. If one fails, the others take over | `http://localhost:11434`, or `https://openrouter.ai/api` for OpenRouter |
+| `IMMICH_ANALYZE_HOSTS` | AI host URLs, separated by commas. If one fails, the others take over. A login (`http://user:password@host`) is masked in the logs | `http://localhost:11434`, or `https://openrouter.ai/api` for OpenRouter |
 | `IMMICH_ANALYZE_API_KEY` | Key for a llama.cpp server with authentication, or for OpenRouter (`sk-or-…`) | none |
 | `IMMICH_ANALYZE_MODEL_NAME` | Model name | `qwen3-vl:4b-thinking-q4_K_M` |
 | `IMMICH_ANALYZE_PROMPT` | The prompt (default below) | see below |
@@ -257,7 +258,7 @@ Immich only lets the owner of an asset change its description. To describe every
 - Each asset is read and written with its owner's key. Assets shared with several users (partner sharing) are only processed once.
 - If one key fails, for example because it expired or lacks a permission, the others keep working. At startup, the log shows how many assets each key found: with Immich 3.2+ those still to be described (`Immich key #2: 38 assets to describe listed`), otherwise, and with `all`, its whole library (`1038 assets listed`).
 - Assets whose owner has no key here can't be written. If every key has `user.read`, they are left out from the start (the log says how many). Otherwise each costs an analysis and shows up as a failure.
-- With `user.read`, log lines name the owner (`Finished processing: [Melissa] 82e3…`), and the statistics at the end show totals for each user. The monitor's progress line and the end of each batch of new uploads show them per user too.
+- With `user.read`, log lines name the owner (`Finished processing: [Maria] 82e3…`), and the statistics at the end show totals for each user. The monitor's progress line and the end of each batch of new uploads show them per user too.
 
 ## Existing descriptions
 
@@ -290,7 +291,7 @@ Assets with many tags could make the prompt too long, so the tag line is limited
 With `IMMICH_ANALYZE_IMMICH_NOTIFICATIONS=true`, the app posts a notification to the bell in Immich's web UI when a pass over the library finishes:
 
 - Each user whose photos got a description sees their own count, e.g. *391 of your photos and videos got an AI description (3 failed). The pass took 4h 05m.*
-- The admin also sees the totals: *All users: 1203 described, 3 failed (Eric: 812, Melissa: 391).*
+- The admin also sees the totals: *All users: 1203 described, 3 failed (Eric: 812, Maria: 391).*
 - Nothing is sent if no photo got a description. New uploads picked up between passes don't send notifications.
 
 Immich only lets admins create notifications. One key must therefore belong to an admin and have `notification.create`, and that key sends the notifications for everyone. Each key also needs `user.read`. At startup, the log says which key will send them, or warns that none can.
@@ -301,7 +302,7 @@ Every line has a timestamp in your `TZ` time zone. The pass over the library cou
 
 ```
 INFO  [ 84%] 100626/119085 (2h 38m, ETA: 6h 12m)
-INFO      Finished processing: [Melissa] 5d2a7c90-… (took 40s)
+INFO      Finished processing: [Maria] 5d2a7c90-… (took 40s)
 ```
 
 Every described or failed asset gets its own line. Assets that are skipped (most of the library after the first run) don't, so a restart doesn't print tens of thousands of lines. While the pass is only skipping, the progress line appears every 10 seconds. `RUST_LOG=debug` also shows a line for each skipped asset. That much output can go over the systemd journal's rate limit, which then drops lines; see [Troubleshooting](#troubleshooting).
@@ -310,10 +311,10 @@ New uploads are counted the same way, per batch of uploads, and the monitor says
 
 ```
 INFO  Monitor: detected 3 new asset(s) (3 in this run)
-INFO  Monitor [ 67%] 2/3 (40s, ETA: 40s) - Eric Rickin 1/2, Melissa Marks 1/1
+INFO  Monitor [ 67%] 2/3 (40s, ETA: 40s) - Eric Rickin 1/2, Maria Miller 1/1
 INFO      Finished processing: [Eric Rickin] 0b9e1f2c-… (took 40s)
 INFO  Monitor: Eric Rickin: 2 successful, 0 failed, 0 skipped, 0 blocked (2 total)
-INFO  Monitor: Melissa Marks: 1 successful, 0 failed, 0 skipped, 0 blocked (1 total)
+INFO  Monitor: Maria Miller: 1 successful, 0 failed, 0 skipped, 0 blocked (1 total)
 INFO  Monitor: all caught up, waiting for new uploads (checking every 10s, next check in 7s at 2026-12-14 16:47:01; next log update by 2026-12-14 17:46:54)
 ```
 

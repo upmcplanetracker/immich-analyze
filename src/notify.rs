@@ -117,7 +117,7 @@ fn own_sentence(counts: &RunCounts) -> String {
     )
 }
 
-/// `1203 described, 5 failed (Eric: 812, Melissa: 391)`.
+/// `1203 described, 5 failed (Eric: 812, Maria: 391)`.
 fn totals_sentence(
     per_user: &BTreeMap<Uuid, RunCounts>,
     total: &RunCounts,

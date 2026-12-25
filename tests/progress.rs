@@ -329,10 +329,10 @@ fn a_monitor_burst_shows_each_users_count_and_summarizes_them_at_the_end() {
     );
 
     // A second user's upload joins the same burst.
-    progress.add_for(Some("Melissa Marks"), 2);
+    progress.add_for(Some("Maria Miller"), 2);
     assert_eq!(
         progress.burst().map(|burst| burst.detail.as_str()),
-        Some("Eric Rickin 0/1, Melissa Marks 0/2")
+        Some("Eric Rickin 0/1, Maria Miller 0/2")
     );
 
     assert_eq!(
@@ -347,11 +347,11 @@ fn a_monitor_burst_shows_each_users_count_and_summarizes_them_at_the_end() {
     );
     assert_eq!(
         progress.burst().map(|burst| burst.detail.as_str()),
-        Some("Eric Rickin 1/1, Melissa Marks 0/2")
+        Some("Eric Rickin 1/1, Maria Miller 0/2")
     );
     assert_eq!(
         progress.finish_one_for(
-            Some("Melissa Marks"),
+            Some("Maria Miller"),
             "skipped",
             "skip b",
             now,
@@ -362,7 +362,7 @@ fn a_monitor_burst_shows_each_users_count_and_summarizes_them_at_the_end() {
     progress.set_next_check(evening(21, 15, 0));
     let lines = progress
         .finish_one_for(
-            Some("Melissa Marks"),
+            Some("Maria Miller"),
             "failed",
             "error c",
             now,
@@ -374,16 +374,16 @@ fn a_monitor_burst_shows_each_users_count_and_summarizes_them_at_the_end() {
         lines,
         [
             "Monitor: Eric Rickin: 1 successful, 0 failed, 0 skipped, 0 blocked (1 total)",
-            "Monitor: Melissa Marks: 0 successful, 1 failed, 1 skipped, 0 blocked (2 total)",
+            "Monitor: Maria Miller: 0 successful, 1 failed, 1 skipped, 0 blocked (2 total)",
             "Monitor: all caught up, waiting for new uploads (checking every 10s, next check in 9m 58s at 2026-12-06 21:15:00; next log update by 2026-12-06 22:05:02)",
         ]
     );
 
     // The next burst starts from zero.
-    progress.add_for(Some("Melissa Marks"), 1);
+    progress.add_for(Some("Maria Miller"), 1);
     assert_eq!(
         progress.burst().map(|burst| burst.detail.as_str()),
-        Some("Melissa Marks 0/1")
+        Some("Maria Miller 0/1")
     );
 }
 

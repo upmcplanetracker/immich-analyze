@@ -186,7 +186,9 @@ add_number IMMICH_ANALYZE_WAIT_TIMEOUT --wait-timeout
 add_number IMMICH_ANALYZE_WAIT_RETRY_INTERVAL --wait-retry-interval
 add_number IMMICH_ANALYZE_MAX_IMAGE_SIZE --max-image-size
 
-echo "Running immich-analyze with args: ${args[*]}"
+# Without the login of an AI host given as http://user:password@host.
+echo "Running immich-analyze with args: ${args[*]}" |
+    sed -E 's#(://)[^/[:space:]]+@#\1[redacted]@#g'
 
 # exec so the binary receives container signals directly.
 exec immich-analyze "${args[@]}"
