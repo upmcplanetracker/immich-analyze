@@ -48,6 +48,64 @@ fn decoded_dimensions(base64_png: &str) -> (u32, u32) {
 }
 
 #[test]
+fn an_avif_original_says_what_to_change() {
+    let avif = Bytes::from_static(b"\0\0\0\x20ftypavif\0\0\0\0");
+    let err = image_bytes_to_png_base64(avif, Uuid::from_u128(1), 0).expect_err("not decodable");
+    assert!(err.to_string().contains("AVIF"), "{err}");
+}
+
+/// Real files, written by libjxl: 8 bits per sample, as Immich's thumbnails have, 16 bits, and
+/// floating point. The colors are what ffmpeg reads at three places in each.
+#[test]
+fn jpeg_xl_can_be_read() {
+    const PLACES: [(u32, u32); 3] = [(4, 4), (32, 10), (60, 4)];
+    const INTEGER: [[u8; 3]; 3] = [[0, 2, 2], [250, 255, 69], [253, 255, 255]];
+    const FLOAT: [[u8; 3]; 3] = [[0, 0, 0], [255, 255, 0], [250, 255, 255]];
+    let asset = Uuid::from_u128(1);
+    for (jxl, colors) in [
+        (&include_bytes!("fixtures/thumbnail.jxl")[..], INTEGER),
+        (include_bytes!("fixtures/16-bit.jxl"), INTEGER),
+        (include_bytes!("fixtures/float.jxl"), FLOAT),
+    ] {
+        let result = image_bytes_to_png_base64(Bytes::from_static(jxl), asset, 0)
+            .expect("JPEG XL is decodable");
+        assert_eq!(decoded_dimensions(&result), (64, 48));
+        let png = STANDARD.decode(&result).expect("result is valid base64");
+        let picture = image::load_from_memory(&png).expect("a PNG").into_rgb8();
+        for ((x_pos, y_pos), expected) in PLACES.into_iter().zip(colors) {
+            let color = picture.get_pixel(x_pos, y_pos).0;
+            let close = color
+                .iter()
+                .zip(expected)
+                .all(|(found, wanted)| found.abs_diff(wanted) <= 6);
+            assert!(close, "{color:?} at {x_pos},{y_pos}, not {expected:?}");
+        }
+
+        let smaller = image_bytes_to_png_base64(Bytes::from_static(jxl), asset, 32)
+            .expect("JPEG XL can be scaled down");
+        assert_eq!(decoded_dimensions(&smaller), (32, 24));
+
+        let cut_off = Bytes::from_static(jxl.get(..40).expect("longer than that"));
+        assert!(image_bytes_to_png_base64(cut_off, asset, 0).is_err());
+    }
+}
+
+#[test]
+fn every_format_immich_serves_can_be_read() {
+    use image::ImageFormat::{Bmp, Gif, Jpeg, Png, WebP};
+    let picture = image::RgbImage::from_pixel(8, 6, image::Rgb([12, 34, 56]));
+    for format in [Bmp, Gif, Jpeg, Png, WebP] {
+        let mut encoded = Vec::new();
+        picture
+            .write_to(&mut Cursor::new(&mut encoded), format)
+            .expect("in-memory encoding works");
+        let result = image_bytes_to_png_base64(Bytes::from(encoded), Uuid::from_u128(1), 0)
+            .expect("decodable");
+        assert_eq!(decoded_dimensions(&result), (8, 6), "{format:?}");
+    }
+}
+
+#[test]
 fn blocked_marker_text_records_status_for_failures() {
     let text = blocked_marker_text(StatusCode::BAD_REQUEST, "PROHIBITED_CONTENT");
 

@@ -6,13 +6,19 @@ use crate::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
+use image::DynamicImage;
 use log::{debug, error, warn};
 use regex::Regex;
 use reqwest::{
     StatusCode,
     header::{HeaderMap, HeaderValue, USER_AGENT},
 };
-use std::{borrow::Cow, error::Error, io::Cursor, sync::OnceLock};
+use std::{
+    borrow::Cow,
+    error::Error,
+    io::Cursor,
+    sync::{Once, OnceLock},
+};
 use strsim::levenshtein;
 use uuid::Uuid;
 
@@ -91,14 +97,17 @@ fn without_reasoning(text: &str) -> &str {
 /// would end the stored block early, and the rest would count as human text.
 #[must_use]
 pub fn clean_ai_text(text: &str) -> String {
-    without_reasoning(text)
-        .replace("[AI]", "")
-        .replace("[/AI]", "")
+    // Control characters first: one inside a marker hides it until it is taken out.
+    let mut cleaned: String = without_reasoning(text)
         .chars()
         .filter(|chr| !chr.is_control() || matches!(chr, '\n' | '\t'))
-        .collect::<String>()
-        .trim()
-        .to_owned()
+        .collect();
+    // Taking out one marker can leave another behind (`[/[/AI]AI]`), so repeat until none is
+    // left. Every pass shortens the text.
+    while cleaned.contains("[AI]") || cleaned.contains("[/AI]") {
+        cleaned = cleaned.replace("[AI]", "").replace("[/AI]", "");
+    }
+    cleaned.trim().to_owned()
 }
 
 static AI_BLOCK_PATTERN: OnceLock<Regex> = OnceLock::new();
@@ -110,6 +119,20 @@ static AI_BLOCK_PATTERN: OnceLock<Regex> = OnceLock::new();
 pub fn get_ai_block_pattern() -> &'static Regex {
     AI_BLOCK_PATTERN
         .get_or_init(|| Regex::new(r"(?s)\[AI\].*?\[/AI\]").expect("Invalid AI block regex"))
+}
+
+/// Teaches the `image` crate to recognize and read JPEG XL, which Immich can use for its
+/// thumbnails. Only the first call does anything.
+fn enable_jpeg_xl() {
+    static REGISTERED: Once = Once::new();
+    REGISTERED.call_once(|| {
+        jxl_image_rs_integration::register_image_decoding_hook();
+    });
+}
+
+/// Whether `image_data` is an AVIF file, which cannot be decoded here.
+fn is_avif(image_data: &[u8]) -> bool {
+    matches!(image_data.get(4..12), Some(b"ftypavif" | b"ftypavis"))
 }
 
 /// Re-encodes `image_data` as a base64-encoded PNG, downscaling to `max_image_size` on the
@@ -127,12 +150,23 @@ pub fn image_bytes_to_png_base64(
     if image_data.is_empty() {
         return Err(AnalysisError::EmptyFile { asset_id });
     }
-    let image =
+    enable_jpeg_xl();
+    let decoded =
         image::load_from_memory(&image_data).map_err(|err| AnalysisError::ProcessingError {
             asset_id,
-            error: format_error_chain(&err),
+            error: if is_avif(&image_data) {
+                "Immich sent an AVIF original, which cannot be read here; use the thumbnail or preview size".to_owned()
+            } else {
+                format_error_chain(&err)
+            },
         })?;
     drop(image_data);
+    // A high dynamic range JPEG XL decodes to floating point, which PNG has no room for.
+    let image = match decoded {
+        DynamicImage::ImageRgb32F(_) => DynamicImage::from(decoded.into_rgb8()),
+        DynamicImage::ImageRgba32F(_) => DynamicImage::from(decoded.into_rgba8()),
+        other => other,
+    };
     let mut png_data = Cursor::new(Vec::new());
     let output_image = if max_image_size > 0 && image.width().max(image.height()) > max_image_size {
         let resized = image.resize(
