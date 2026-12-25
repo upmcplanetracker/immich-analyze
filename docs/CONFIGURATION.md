@@ -4,7 +4,7 @@ Everything beyond the quick start. [Back to the README](../README.md).
 
 ## Changes from original repo
 
-Compared on **December 24, 2026** with [timasoft/immich-analyze](https://github.com/timasoft/immich-analyze) at `b23327a` (December 20, 2026, v0.8.0). The fork's version is **v1.5.6**; the two number their versions separately. This fork started from v0.6.1 in November 2026 and has been developed separately since, so both have things the other lacks.
+Compared on **December 25, 2026** with [timasoft/immich-analyze](https://github.com/timasoft/immich-analyze) at `e237756` (December 25, 2026; latest release v0.8.0). The fork's version is **v1.5.7**; the two number their versions separately. This fork started from v0.6.1 in November 2026 and has been developed separately since, so both have things the other lacks.
 
 | | Original | This fork |
 |---|---|---|
@@ -20,6 +20,7 @@ Compared on **December 24, 2026** with [timasoft/immich-analyze](https://github.
 | Long tag lists in the prompt | Sent in full | Limited (`IMMICH_ANALYZE_LIMIT_TAGS`) |
 | Logs | Mixed: some lines without a time or level | Time and level on every line, optional heartbeat |
 | Secrets | In v0.6.1, where this fork started: the Immich key goes along when Immich's address redirects to another host | Never sent to another host; a login in an AI host's URL is masked in the logs |
+| Image formats | JPEG XL, which Immich 4 can use for its thumbnails, can't be read: every photo fails | JPEG XL works; decoders for formats Immich never sends are left out |
 | Immich bell notifications | No | Optional |
 
 **Only in the original:**
@@ -348,6 +349,7 @@ With OpenRouter, the defaults are fine.
 - **`Immich key #… lacks the permission …` at startup:** edit the key in Immich (see [API key permissions](#api-key-permissions)) and restart.
 - **A key shows `0 assets to describe listed`:** everything of that user is described already. With `0 assets listed`, the user has no assets.
 - **Model not found at startup:** check the model name against `curl http://ollama:11434/api/tags` (Ollama) or the server's model list.
+- **"Immich sent an AVIF original":** AVIF can't be read. Only `IMMICH_ANALYZE_THUMBNAIL_SIZE=fullsize` can get one; use `preview` or `thumbnail`. JPEG, WebP, JPEG XL, PNG, GIF and BMP all work.
 - **Slow analysis:** keep the `thumbnail` size. If descriptions miss detail, try `IMMICH_ANALYZE_THUMBNAIL_SIZE=preview` with `IMMICH_ANALYZE_MAX_IMAGE_SIZE=1024`.
 - **Hosts keep getting paused:** see [Failing hosts and shared GPUs](#failing-hosts-and-shared-gpus).
 - **`another immich-analyze is using it` at startup:** two containers share one state volume. Stop one, or give each its own.

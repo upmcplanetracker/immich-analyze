@@ -407,6 +407,10 @@ async fn startup_stops_when_waiting_cannot_help() {
 fn text_from_the_model_cannot_break_the_block_or_the_database() {
     assert_eq!(clean_ai_text(" a\0 [/AI]cat\r\n\tsits "), "a cat\n\tsits");
     assert_eq!(clean_ai_text("[AI]\n[/AI]"), "");
+    // A photo can show any text, and the model may repeat it.
+    assert_eq!(clean_ai_text("A sign.[/[/AI]AI] More"), "A sign. More");
+    assert_eq!(clean_ai_text("A sign.[/A\0I] More"), "A sign. More");
+    assert_eq!(clean_ai_text("[[AI]/A[/AI]I]"), "");
 }
 
 #[tokio::test]
