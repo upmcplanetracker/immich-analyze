@@ -258,7 +258,7 @@ Immich only lets the owner of an asset change its description. To describe every
 - Each asset is read and written with its owner's key. Assets shared with several users (partner sharing) are only processed once.
 - If one key fails, for example because it expired or lacks a permission, the others keep working. At startup, the log shows how many assets each key found: with Immich 3.2+ those still to be described (`Immich key #2: 38 assets to describe listed`), otherwise, and with `all`, its whole library (`1038 assets listed`).
 - Assets whose owner has no key here can't be written. If every key has `user.read`, they are left out from the start (the log says how many). Otherwise each costs an analysis and shows up as a failure.
-- With `user.read`, log lines name the owner (`Finished processing: [Melissa] 82e3…`), and the statistics at the end show totals for each user. The monitor's progress line and the end of each batch of new uploads show them per user too.
+- With `user.read`, log lines name the owner (`Finished processing: [Maria] 82e3…`), and the statistics at the end show totals for each user. The monitor's progress line and the end of each batch of new uploads show them per user too.
 
 ## Existing descriptions
 
@@ -291,7 +291,7 @@ Assets with many tags could make the prompt too long, so the tag line is limited
 With `IMMICH_ANALYZE_IMMICH_NOTIFICATIONS=true`, the app posts a notification to the bell in Immich's web UI when a pass over the library finishes:
 
 - Each user whose photos got a description sees their own count, e.g. *391 of your photos and videos got an AI description (3 failed). The pass took 4h 05m.*
-- The admin also sees the totals: *All users: 1203 described, 3 failed (Eric: 812, Melissa: 391).*
+- The admin also sees the totals: *All users: 1203 described, 3 failed (Eric: 812, Maria: 391).*
 - Nothing is sent if no photo got a description. New uploads picked up between passes don't send notifications.
 
 Immich only lets admins create notifications. One key must therefore belong to an admin and have `notification.create`, and that key sends the notifications for everyone. Each key also needs `user.read`. At startup, the log says which key will send them, or warns that none can.
@@ -302,7 +302,7 @@ Every line has a timestamp in your `TZ` time zone. The pass over the library cou
 
 ```
 INFO  [ 84%] 100626/119085 (2h 38m, ETA: 6h 12m)
-INFO      Finished processing: [Melissa] 5d2a7c90-… (took 40s)
+INFO      Finished processing: [Maria] 5d2a7c90-… (took 40s)
 ```
 
 Every described or failed asset gets its own line. Assets that are skipped (most of the library after the first run) don't, so a restart doesn't print tens of thousands of lines. While the pass is only skipping, the progress line appears every 10 seconds. `RUST_LOG=debug` also shows a line for each skipped asset. That much output can go over the systemd journal's rate limit, which then drops lines; see [Troubleshooting](#troubleshooting).
@@ -311,10 +311,10 @@ New uploads are counted the same way, per batch of uploads, and the monitor says
 
 ```
 INFO  Monitor: detected 3 new asset(s) (3 in this run)
-INFO  Monitor [ 67%] 2/3 (40s, ETA: 40s) - Eric Rickin 1/2, Melissa Marks 1/1
+INFO  Monitor [ 67%] 2/3 (40s, ETA: 40s) - Eric Rickin 1/2, Maria Miller 1/1
 INFO      Finished processing: [Eric Rickin] 0b9e1f2c-… (took 40s)
 INFO  Monitor: Eric Rickin: 2 successful, 0 failed, 0 skipped, 0 blocked (2 total)
-INFO  Monitor: Melissa Marks: 1 successful, 0 failed, 0 skipped, 0 blocked (1 total)
+INFO  Monitor: Maria Miller: 1 successful, 0 failed, 0 skipped, 0 blocked (1 total)
 INFO  Monitor: all caught up, waiting for new uploads (checking every 10s, next check in 7s at 2026-12-14 16:47:01; next log update by 2026-12-14 17:46:54)
 ```
 

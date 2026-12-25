@@ -473,8 +473,8 @@ fn merge_ai_block_handles_text_only_on_one_side() {
 #[test]
 fn human_text_drops_ai_blocks_and_blocked_markers() {
     assert_eq!(
-        human_text("Trip to Rome\n\n[AI]\nA fountain\n[/AI]\n\nWith Melissa").as_deref(),
-        Some("Trip to Rome\n\nWith Melissa")
+        human_text("Trip to Rome\n\n[AI]\nA fountain\n[/AI]\n\nWith Maria").as_deref(),
+        Some("Trip to Rome\n\nWith Maria")
     );
     assert_eq!(human_text("[AI]\nonly AI\n[/AI]"), None);
     assert_eq!(

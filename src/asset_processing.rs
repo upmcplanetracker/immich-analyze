@@ -623,7 +623,7 @@ pub fn skipped_not_listed_note(skipped: u32) -> Option<String> {
 }
 
 /// One summary line per Immich key, e.g.
-/// `Melissa Marks: 812 successful, 3 failed, 0 skipped, 0 blocked (815 total)`.
+/// `Maria Miller: 812 successful, 3 failed, 0 skipped, 0 blocked (815 total)`.
 fn print_owner_statistics(per_owner: &BTreeMap<String, RunCounts>) {
     if per_owner.is_empty() {
         return;
