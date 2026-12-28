@@ -38,6 +38,10 @@ Environment=IMMICH_ANALYZE_STATE_DIR=/state
 # Join the network your Immich and AI containers use, for example:
 #Network=immich.network
 
+# Only for the HTTP API (IMMICH_ANALYZE_API_TOKEN), and only if the program using it is not
+# in the same container network.
+#PublishPort=127.0.0.1:8080:8080
+
 # Hardening: the app only writes to /state.
 ReadOnly=true
 NoNewPrivileges=true

@@ -2,6 +2,15 @@
 
 Breaking changes and security fixes, newest first. For everything else, see the [releases](https://github.com/upmcplanetracker/immich-analyze/releases).
 
+## v1.6.0
+
+No breaking changes, and both new features are off by default.
+
+**New**
+
+- **Describe chosen photos over HTTP.** With `IMMICH_ANALYZE_API_TOKEN` set, other programs can send asset IDs or Immich links to `POST /analyze` and get the descriptions back. `IMMICH_ANALYZE_MODE=api` does only that. See [Describing chosen photos over HTTP](docs/CONFIGURATION.md#describing-chosen-photos-over-http).
+- **Pause while Immich's machine learning is busy.** With `IMMICH_ANALYZE_WAIT_FOR_SMART_SEARCH=true`, analysis waits until Immich's Smart Search, face detection and OCR queues are empty, for when both use the same GPU. It needs an admin's key with `queue.read`. See [Pausing for Immich's machine learning](docs/CONFIGURATION.md#pausing-for-immichs-machine-learning).
+
 ## v1.5.9
 
 No breaking changes. When the app stops because of an error, the reason is now a normal log line with time and level; it was a second, differently formatted `Error: …` line before.

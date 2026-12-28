@@ -46,6 +46,7 @@ Breaking changes are in **[CHANGELOG.md](CHANGELOG.md)**, everything else is in 
 - [Install: Podman Quadlet, Compose, building from source](docs/CONFIGURATION.md#install)
 - [Restarts, state and clocks](docs/CONFIGURATION.md#restarts-state-and-clocks)
 - [All settings](docs/CONFIGURATION.md#settings)
+- [Describing chosen photos over HTTP](docs/CONFIGURATION.md#describing-chosen-photos-over-http)
 - [Several users](docs/CONFIGURATION.md#several-users) and [existing descriptions](docs/CONFIGURATION.md#existing-descriptions)
 - [Troubleshooting](docs/CONFIGURATION.md#troubleshooting) and [development](docs/CONFIGURATION.md#development)
 

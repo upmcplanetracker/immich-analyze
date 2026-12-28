@@ -2,11 +2,12 @@
 
 use clap::Parser as _;
 use immich_analyze::{
+    api::{self, Api},
     args::{Args, OverwritePolicy},
     asset_processing::{BATCH_RETRY_WAITS, display_results, process_assets_with_retry_rounds},
     circuit_breaker::BreakerConfig,
     config::MonitorConfig,
-    health,
+    health, heartbeat,
     host_manager::HostManager,
     immich_api::{ApiProvider, AssetRef},
     monitor::{self, StartState},
@@ -17,7 +18,10 @@ use immich_analyze::{
     utils::{default_headers, format_error_chain, hide_in_logs, init_logger, validate_args},
 };
 use log::{error, info, warn};
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::{
+    net::TcpListener,
+    signal::unix::{SignalKind, signal},
+};
 
 use std::{error::Error, fs::File, num::NonZeroU32, process::ExitCode, sync::Arc, time::Duration};
 
@@ -41,7 +45,12 @@ async fn main() -> ExitCode {
 async fn start() -> Result<(), Box<dyn Error>> {
     let mut args = Args::parse();
     args.normalize();
-    hide_in_logs(args.immich_api_keys.iter().chain(&args.api_key));
+    hide_in_logs(
+        args.immich_api_keys
+            .iter()
+            .chain(&args.api_key)
+            .chain(&args.api_token),
+    );
 
     validate_args(&args)?;
 
@@ -141,6 +150,13 @@ fn open_persistence(args: &Args) -> Result<Persistence, Box<dyn Error>> {
 async fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     let mut persistence = open_persistence(args)?;
     let _lock = persistence.lock.take();
+    // Opened first, so that a port in use is reported right away. Requests made before
+    // everything is ready wait.
+    let api_listener = if args.api_token.is_some() && (args.api || args.monitor || args.combined) {
+        Some(api::bind(args.api_bind).await?)
+    } else {
+        None
+    };
     let immich_api_provider = {
         let api_url = args
             .immich_api_url
@@ -149,12 +165,16 @@ async fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         if args.immich_api_keys.is_empty() {
             return Err("IMMICH_API_KEY required. Set via --immich-api-keys or IMMICH_API_KEY env var (comma-separated for multiple keys)".into());
         }
-        let provider = ApiProvider::with_timeout(
+        let mut provider = ApiProvider::with_timeout(
             api_url,
             &args.immich_api_keys,
             Duration::from_secs(args.immich_timeout),
         )?
         .with_transient_retries(IMMICH_RETRY_BASE);
+        if args.wait_for_smart_search {
+            provider = provider
+                .with_smart_search_wait(Duration::from_secs(args.smart_search_poll_interval));
+        }
         if !args.no_wait_for_immich {
             let timeout_display = if args.wait_timeout == 0 {
                 "∞".to_owned()
@@ -181,6 +201,7 @@ async fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         provider.detect_version().await;
         provider.resolve_key_names().await;
         provider.check_key_permissions().await?;
+        provider.check_smart_search_wait().await;
         if args.immich_notifications && !args.monitor {
             notify::log_notification_setup(&provider);
         }
@@ -227,8 +248,28 @@ async fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         return Err(message.into());
     }
 
+    // Everything that analyzes assets shares these.
+    let slots = Slots::new(args.max_concurrent);
+    if let Some(listener) = api_listener
+        && let Some(api) = Api::from_args(
+            args,
+            Arc::clone(&immich_api_provider),
+            Arc::clone(&host_manager),
+            Arc::clone(&slots),
+        )
+    {
+        if args.api {
+            return run_api_mode(args, listener, api).await;
+        }
+        tokio::spawn(async move {
+            if let Err(err) = api::serve(listener, api).await {
+                error!("The HTTP API stopped: {err}");
+            }
+        });
+    }
+
     if args.combined {
-        run_combined_mode(args, immich_api_provider, host_manager, persistence).await
+        run_combined_mode(args, immich_api_provider, host_manager, persistence, slots).await
     } else if args.monitor {
         // Resume where the last run left off. A point ahead of Immich's clock (its clock was
         // set back) would skip uploads, so it is capped at Immich's "now".
@@ -259,6 +300,7 @@ async fn run(args: &Args) -> Result<(), Box<dyn Error>> {
             watermark: watermark.or(Some(connected_at)),
             state_dir: persistence.state_dir,
             checkpoint: persistence.checkpoint,
+            slots: Some(slots),
             ..StartState::default()
         };
         run_monitor_mode(args, immich_api_provider, host_manager, start).await;
@@ -281,6 +323,21 @@ async fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     }
 }
 
+/// Describes only what is asked for over HTTP.
+async fn run_api_mode(
+    args: &Args,
+    listener: TcpListener,
+    api: Arc<Api>,
+) -> Result<(), Box<dyn Error>> {
+    log_overwrite_policy(args);
+    if let Some(after) = MonitorConfig::from_args(args).log_heartbeat {
+        tokio::spawn(heartbeat::run(after, || {
+            "HTTP API: heartbeat: waiting for requests or working on them".to_owned()
+        }));
+    }
+    Ok(api::run_alone(listener, api).await?)
+}
+
 /// Lists the library once, then processes it in the background while monitoring new uploads.
 ///
 /// The monitor starts from the moment just before that listing and knows every listed asset,
@@ -292,6 +349,7 @@ async fn run_combined_mode(
     immich_api_provider: Arc<ApiProvider>,
     host_manager: Arc<HostManager>,
     persistence: Persistence,
+    slots: Arc<Slots>,
 ) -> Result<(), Box<dyn Error>> {
     info!("{}", rust_i18n::t!("main.combined_mode_activated"));
     // On Immich's clock, which stamps the `createdAt` the monitor compares against. The batch
@@ -301,7 +359,6 @@ async fn run_combined_mode(
     let listing = immich_api_provider
         .list_library(args.effective_overwrite_policy())
         .await?;
-    let slots = Slots::new(args.max_concurrent);
     let checkpoint = persistence.checkpoint;
     let start = StartState {
         known_assets: listing.assets.iter().map(|asset| asset.id).collect(),

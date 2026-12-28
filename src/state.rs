@@ -310,10 +310,10 @@ pub fn pass_fingerprint(args: &Args) -> String {
 }
 
 /// Whether `args` asks for an overwrite-all pass, the only policy that needs a checkpoint:
-/// the others can tell a finished asset by its description.
+/// the others can tell a finished asset by its description, and `--api` makes no pass.
 #[must_use]
 pub fn needs_checkpoint(args: &Args) -> bool {
-    args.effective_overwrite_policy() == OverwritePolicy::All
+    !args.api && args.effective_overwrite_policy() == OverwritePolicy::All
 }
 
 /// 64-bit FNV-1a: tiny, and stable across Rust releases (unlike `DefaultHasher`), which a

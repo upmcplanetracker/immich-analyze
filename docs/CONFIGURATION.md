@@ -4,7 +4,7 @@ Everything beyond the quick start. [Back to the README](../README.md).
 
 ## Changes from original repo
 
-Compared on **December 28, 2026** with [timasoft/immich-analyze](https://github.com/timasoft/immich-analyze) at `1be6b83` (December 27, 2026; latest release v0.8.0). The fork's version is **v1.5.9**; the two number their versions separately. This fork started from v0.6.1 in November 2026 and has been developed separately since, so both have things the other lacks.
+Compared on **December 28, 2026** with [timasoft/immich-analyze](https://github.com/timasoft/immich-analyze) at `1be6b83` (December 27, 2026; latest release v0.8.0). The fork's version is **v1.6.0**; the two number their versions separately. This fork started from v0.6.1 in November 2026 and has been developed separately since, so both have things the other lacks.
 
 | | Original | This fork |
 |---|---|---|
@@ -23,15 +23,15 @@ Compared on **December 28, 2026** with [timasoft/immich-analyze](https://github.
 | Names and error messages from other servers in the logs | Written as they are: a line break can fake a log line, and an error page is logged in full | Extra lines are indented, terminal codes removed, long error pages cut |
 | Rotated photos with `fullsize` | The model sees them sideways | Turned upright first |
 | Image formats | JPEG XL, which Immich 4 can use for its thumbnails, can't be read: every photo fails | JPEG XL works; decoders for formats Immich never sends are left out |
+| Pausing for Immich's machine learning | Smart Search only. With Immich 4, jobs waiting in a paused queue are waited for too. Needs a key with `job.read` | Smart Search, face detection and OCR; a paused queue isn't waited for. Needs an admin's key with `queue.read` |
+| On-demand HTTP API | The caller waits for the results. A request can name its assets, nothing else | Same request and results. A request can also set the overwrite policy for its assets, or be answered at once (`"wait": false`) |
 | Immich bell notifications | No | Optional |
 
 **Only in the original:**
 
 | Feature | What it does | Settings |
 |---|---|---|
-| [On-demand HTTP API](https://github.com/timasoft/immich-analyze/blob/main/docs/api-mode.md) | Another program sends asset IDs or Immich links to `POST /analyze` (with a token) and gets the descriptions back. Can run next to the batch pass and the monitor. | `--api`, `IMMICH_ANALYZE_API_*`, `IMMICH_ANALYZE_QUEUE_CAPACITY` |
 | Mistral | Mistral's cloud API as a fourth interface, next to Ollama, llama.cpp and OpenRouter. Not in a release yet. | `IMMICH_ANALYZE_INTERFACE=mistral` |
-| Wait for Smart Search | Pauses analysis while Immich's Smart Search queue has work, for when both share a GPU. Needs an API key with `job.read`. For what this fork does instead, see [Failing hosts and shared GPUs](#failing-hosts-and-shared-gpus). | `IMMICH_ANALYZE_WAIT_FOR_SMART_SEARCH`, `IMMICH_ANALYZE_SMART_SEARCH_*` |
 | Russian messages | Interface language, English or Russian. Removed here. | `IMMICH_ANALYZE_LANG` |
 | Nix | Flake to build and run it. Removed here. | |
 | crates.io | `cargo install immich-analyze` installs the original. This fork installs from GitHub (see [Other ways to run it](#other-ways-to-run-it)). | |
@@ -40,13 +40,14 @@ For every single change, see the [commit history](https://github.com/upmcplanetr
 
 ## How it works
 
-There are three modes (`IMMICH_ANALYZE_MODE`):
+There are four modes (`IMMICH_ANALYZE_MODE`):
 
 | Mode | What it does |
 |---|---|
 | `combined` (default) | Goes through the whole library once, and at the same time watches for new uploads. Both share the `IMMICH_ANALYZE_MAX_CONCURRENT` limit and take turns. |
 | `batch` | Goes through the whole library once, then exits. |
 | `monitor` | Only watches for new uploads, every `IMMICH_ANALYZE_API_POLL_INTERVAL` seconds. |
+| `api` | Only describes what other programs ask for, see [Describing chosen photos over HTTP](#describing-chosen-photos-over-http). That can also be switched on in `combined` and `monitor` mode. |
 
 For each asset, the app:
 
@@ -139,7 +140,7 @@ All settings are environment variables. Only the first two are required.
 Values are checked at startup, and a value that can't be understood stops the container with a message rather than being ignored:
 
 - Switches (`true`/`false` settings) also accept `yes`/`no`, `on`/`off` and `1`/`0`, in any case.
-- Numbers must be whole numbers. `IMMICH_ANALYZE_MAX_CONCURRENT`, `_TIMEOUT`, `_IMMICH_TIMEOUT`, `_API_POLL_INTERVAL` and `_WAIT_RETRY_INTERVAL` must be at least 1.
+- Numbers must be whole numbers. `IMMICH_ANALYZE_MAX_CONCURRENT`, `_TIMEOUT`, `_IMMICH_TIMEOUT`, `_API_POLL_INTERVAL`, `_API_MAX_ASSETS`, `_SMART_SEARCH_POLL_INTERVAL` and `_WAIT_RETRY_INTERVAL` must be at least 1.
 - Spaces around values are ignored, and so are empty entries in comma-separated lists (`IMMICH_API_KEY=a, b,`).
 - A variable that is set but blank counts as not set.
 - AI host addresses must start with `http://` or `https://`.
@@ -177,7 +178,7 @@ The default prompt is: *Create a detailed description for the image for proper i
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `IMMICH_ANALYZE_MODE` | `combined`, `batch` or `monitor` | `combined` |
+| `IMMICH_ANALYZE_MODE` | `combined`, `batch`, `monitor` or `api` | `combined` |
 | `IMMICH_ANALYZE_OVERWRITE_POLICY` | `none`, `missing-ai` or `all`, see [Existing descriptions](#existing-descriptions) | `none` |
 | `IMMICH_ANALYZE_PRESERVE_HUMAN` | With `all`, keep human-written text and replace only the `[AI]` block | `false` |
 | `IMMICH_ANALYZE_DISABLE_AI_WRAPPER` | Store plain text without `[AI]` markers. Later runs can then no longer tell AI text from human text, so it can't be combined with `missing-ai` | `false` |
@@ -196,6 +197,16 @@ The default prompt is: *Create a detailed description for the image for proper i
 | `IMMICH_ANALYZE_UNAVAILABLE_DURATION` | First pause for a failing host, in seconds. It doubles each time | `60` |
 | `IMMICH_ANALYZE_BREAKER_MAX_COOLDOWN` | Longest pause or retry wait, in seconds | `600` |
 | `IMMICH_ANALYZE_API_POLL_INTERVAL` | Seconds between checks for new uploads | `10` |
+| `IMMICH_ANALYZE_WAIT_FOR_SMART_SEARCH` | Pause while Immich's machine learning has work, see [Pausing for Immich's machine learning](#pausing-for-immichs-machine-learning) | `false` |
+| `IMMICH_ANALYZE_SMART_SEARCH_POLL_INTERVAL` | Seconds between checks during that pause | `60` |
+
+**HTTP API** (see [Describing chosen photos over HTTP](#describing-chosen-photos-over-http))
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `IMMICH_ANALYZE_API_TOKEN` | Password for the API, at least 16 characters. Setting it switches the API on in `combined`, `monitor` and `api` mode; `api` mode needs it | none (off) |
+| `IMMICH_ANALYZE_API_BIND` | Address and port it listens on | `0.0.0.0:8080` |
+| `IMMICH_ANALYZE_API_MAX_ASSETS` | Most assets asked for and not finished yet, over all requests | `100` |
 
 **State**
 
@@ -252,6 +263,7 @@ Create the key in Immich under *Account Settings → API Keys*. It needs:
 | `asset.update` | Write the descriptions |
 | `user.read` (recommended) | Show whose photo each log line is about, and find the admin for notifications |
 | `notification.create` (optional, admin key only) | Only for [Immich notifications](#immich-notifications) |
+| `queue.read` (optional, admin key only) | Only for [pausing for Immich's machine learning](#pausing-for-immichs-machine-learning). Before Immich 2.4 it is `job.read` |
 
 The first three are checked at startup. A key that lacks one is reported and its assets are left out, because an analysis whose result can't be written is wasted. If no key has all three, the app stops.
 
@@ -281,6 +293,51 @@ In short:
 - **Redo all AI descriptions with a new model or prompt, and keep captions:** `all` with `IMMICH_ANALYZE_PRESERVE_HUMAN=true`.
 
 Some providers refuse certain images for good (for example a `PROHIBITED_CONTENT` content-policy block). Such an asset gets the description `[AI] IMMICH-ANALYZE:BLOCKED: <reason> [/AI]`, so it isn't sent again on every run. To try it again, use `all` or delete that description in Immich.
+
+## Describing chosen photos over HTTP
+
+With `IMMICH_ANALYZE_API_TOKEN` set, other programs can ask for certain photos, for example a script that describes an album again with a better prompt. In `combined` and `monitor` mode this comes on top of the usual work; in `api` mode the app does nothing else.
+
+1. Make a token with `openssl rand -hex 32` and set it as `IMMICH_ANALYZE_API_TOKEN`.
+2. Publish the port, if the other program isn't in the same container network: `PublishPort=127.0.0.1:8080:8080` in the `.container` file, or `ports: ["127.0.0.1:8080:8080"]` in Compose.
+3. Send asset IDs, links copied from Immich, or both:
+
+   ```bash
+   curl http://127.0.0.1:8080/analyze \
+     -H "Authorization: Bearer $TOKEN" \
+     -d '{"asset_ids": ["0b9e1f2c-…"], "urls": ["https://photos.example.com/photos/5d2a7c90-…"]}'
+   ```
+
+The answer comes when all of them are done:
+
+```json
+{"results": [
+  {"asset_id": "0b9e1f2c-…", "status": "analyzed", "description": "A cat on a red sofa…"},
+  {"asset_id": "5d2a7c90-…", "status": "skipped"}
+]}
+```
+
+| `status` | Meaning |
+|---|---|
+| `analyzed` | Described. The description is in Immich, and in the answer |
+| `skipped` | It has a description that the overwrite policy keeps |
+| `blocked` | The AI provider refuses this image for good; `error` has the reason |
+| `in_progress` | An earlier request for it isn't done yet |
+| `error` | Failed, see `error`. It isn't tried again unless you ask |
+
+Two optional fields:
+
+- `"overwrite_policy"`: `none`, `missing-ai` or `all`, for this request only. Use `all` to replace a description; whether human text in it is kept still depends on `IMMICH_ANALYZE_PRESERVE_HUMAN`.
+- `"wait": false`: answers right away with status 202 and the list of accepted assets. An analysis takes a minute or more, so use this for more than a few photos, or if a proxy in between cuts off long requests.
+
+Good to know:
+
+- Photos asked for share `IMMICH_ANALYZE_MAX_CONCURRENT` with the library pass and the monitor and take turns with them, so a request doesn't wait for the whole library.
+- Work goes on if the other program hangs up. A restart of the app drops it; ask again.
+- While all AI hosts are down, requests wait for them (see `IMMICH_ANALYZE_MAX_RETRIES`).
+- A request over the limit is refused as a whole: with status 413 if it alone asks for more than `IMMICH_ANALYZE_API_MAX_ASSETS`, and with 429 if there is no room right now. A wrong token gets 401, and a request that can't be understood 400. All of these come with `{"error": "…"}`.
+- Links are only searched for the ID; the app never opens them.
+- **Keep it in your own network.** The connection isn't encrypted, and whoever has the token can read and replace descriptions of every user whose key the app has. Behind a reverse proxy, use HTTPS.
 
 ## Prompt enrichment
 
@@ -345,6 +402,15 @@ Now and then a single image makes a model server crash or time out every time. A
 - set `IMMICH_ANALYZE_TIMEOUT` to your slowest single analysis plus the longest request another app might put in front of it (e.g. `900`). Make sure any proxy in between allows at least as long.
 
 With OpenRouter, the defaults are fine.
+
+### Pausing for Immich's machine learning
+
+If Immich's own machine learning runs on the same GPU, set `IMMICH_ANALYZE_WAIT_FOR_SMART_SEARCH=true`. Before each analysis, the app then checks Immich's Smart Search, face detection and OCR queues, and waits until they have nothing left. An analysis already running is finished first.
+
+- It needs the key of an Immich admin with the `queue.read` permission, as only admins may see the queues. At startup the log says that analysis will pause, or that no key may read the queues; without one, the app works as if this were off.
+- Jobs waiting in a queue you have paused in Immich don't count; they could wait forever.
+- While it waits, the queues are checked every `IMMICH_ANALYZE_SMART_SEARCH_POLL_INTERVAL` seconds, and the log says so every 5 minutes. The time counts toward `took …` in the log line of that asset.
+- If Immich can't be asked, analysis goes on. During a pause, 10 failed checks in a row end it.
 
 ## Troubleshooting
 

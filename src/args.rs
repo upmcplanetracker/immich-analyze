@@ -1,6 +1,7 @@
 use crate::prompt_enricher::DEFAULT_TAG_LIMIT;
 use clap::{Parser, ValueEnum};
-use std::{num::NonZeroU32, path::PathBuf};
+use serde::Deserialize;
+use std::{net::SocketAddr, num::NonZeroU32, path::PathBuf};
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[value(rename_all = "lower")]
@@ -32,7 +33,8 @@ impl std::fmt::Display for ThumbnailSize {
     }
 }
 
-#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(ValueEnum, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
 pub enum OverwritePolicy {
     /// Only analyze assets without any description
     #[default]
@@ -54,6 +56,25 @@ pub struct Args {
     /// Enable combined mode: process existing images then monitor for new ones
     #[arg(short, long)]
     pub combined: bool,
+    /// Only analyze what is asked for over HTTP (POST /analyze); needs --api-token. With a token,
+    /// monitor and combined mode take such requests too
+    #[arg(long, conflicts_with_all = ["monitor", "combined"])]
+    pub api: bool,
+    /// Token that requests to POST /analyze must carry (Authorization: Bearer ...). Setting it
+    /// turns the HTTP API on
+    #[arg(long, env = "IMMICH_ANALYZE_API_TOKEN", hide_env_values = true)]
+    pub api_token: Option<String>,
+    /// Address the HTTP API listens on
+    #[arg(long, env = "IMMICH_ANALYZE_API_BIND", default_value = "0.0.0.0:8080")]
+    pub api_bind: SocketAddr,
+    /// Most assets taken over HTTP that are not finished yet, over all requests (at least 1)
+    #[arg(
+        long,
+        env = "IMMICH_ANALYZE_API_MAX_ASSETS",
+        default_value_t = 100,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    pub api_max_assets: u32,
     /// Analyze every asset, even those that already have a description (same as
     /// --overwrite-policy all). Existing descriptions are replaced unless --preserve-human is set
     #[arg(short, long)]
@@ -201,6 +222,13 @@ pub struct Args {
     /// Interval in seconds between retry attempts when waiting for Immich (at least 1)
     #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..))]
     pub wait_retry_interval: u64,
+    /// Pause analysis while Immich's machine learning (Smart Search, face detection, OCR) has work,
+    /// for when both share a GPU. Needs a key of an Immich admin with the `queue.read` permission
+    #[arg(long, default_value_t = false)]
+    pub wait_for_smart_search: bool,
+    /// Seconds between checks while --wait-for-smart-search has analysis paused (at least 1)
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
+    pub smart_search_poll_interval: u64,
     /// Minutes without log output before monitor mode writes a heartbeat line (0 to disable)
     #[arg(long, env = "LOG_HEARTBEAT_MINUTES", default_value_t = 60)]
     pub log_heartbeat_minutes: u32,
@@ -243,16 +271,17 @@ pub fn clean_list(values: &[String]) -> Vec<String> {
 
 impl Args {
     /// Normalizes the comma-separated lists read from the environment (see [`clean_list`]) and
-    /// the AI key: a stray line ending in it makes every request unbuildable, a blank one is none.
-    /// Call once after parsing, before the values are used.
+    /// the AI key and API token: a stray line ending in the key makes every request unbuildable,
+    /// and a blank one is none. Call once after parsing, before the values are used.
     pub fn normalize(&mut self) {
         self.immich_api_keys = clean_list(&self.immich_api_keys);
         self.hosts = clean_list(&self.hosts);
-        self.api_key = self
-            .api_key
-            .take()
-            .map(|key| key.trim().to_owned())
-            .filter(|key| !key.is_empty());
+        for secret in [&mut self.api_key, &mut self.api_token] {
+            *secret = secret
+                .take()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty());
+        }
     }
 
     #[must_use]

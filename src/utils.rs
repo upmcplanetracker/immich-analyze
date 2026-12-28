@@ -390,6 +390,7 @@ pub fn validate_args(args: &crate::args::Args) -> Result<(), Box<dyn Error>> {
                 rust_i18n::t!("warning.preserve_human_with_policy_none")
             );
         }
+        validate_api_settings(args)?;
         for host in &args.hosts {
             // `ollama:11434` parses as a URL with the scheme `ollama`; every request to it
             // would fail and be retried forever.
@@ -404,6 +405,27 @@ pub fn validate_args(args: &crate::args::Args) -> Result<(), Box<dyn Error>> {
             }
         }
         Ok(())
+    }
+}
+
+/// Checks the settings of the HTTP API.
+fn validate_api_settings(args: &crate::args::Args) -> Result<(), String> {
+    match &args.api_token {
+        None if args.api => Err(
+            "Mode api needs a token: set IMMICH_ANALYZE_API_TOKEN, for example to the output of `openssl rand -hex 32`"
+                .to_owned(),
+        ),
+        Some(token) if token.len() < crate::api::MIN_TOKEN_LENGTH => Err(format!(
+            "IMMICH_ANALYZE_API_TOKEN is too short: use at least {} characters, for example the output of `openssl rand -hex 32`",
+            crate::api::MIN_TOKEN_LENGTH
+        )),
+        Some(_) if !args.api && !args.monitor && !args.combined => {
+            warn!(
+                "IMMICH_ANALYZE_API_TOKEN has no effect in batch mode, which stops when the library is done; the HTTP API stays off"
+            );
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -478,6 +500,12 @@ pub fn log_text(raw: &str, secrets: &[String]) -> String {
     text
 }
 
+/// [`log_text`] without the secrets named to [`hide_in_logs`].
+#[must_use]
+pub fn without_secrets(raw: &str) -> String {
+    log_text(raw, LOG_SECRETS.get().map_or(&[], Vec::as_slice))
+}
+
 /// The start of an answer, for log lines and error messages; error pages can be long.
 #[must_use]
 pub fn excerpt(body: &str) -> String {
@@ -517,10 +545,7 @@ pub fn init_logger() {
             let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f %:z");
             let style = buf.default_level_style(record.level());
             let level = record.level();
-            let message = log_text(
-                &record.args().to_string(),
-                LOG_SECRETS.get().map_or(&[], Vec::as_slice),
-            );
+            let message = without_secrets(&record.args().to_string());
             if level <= log::Level::Info {
                 writeln!(buf, "{timestamp} {style}{level:<5}{style:#} {message}")
             } else {

@@ -28,14 +28,32 @@ use std::{
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-/// Runs one batch asset: checks the overwrite policy first and downloads the thumbnail only
-/// when the asset is going to be analyzed, so skipped assets cost a single metadata request.
-async fn process_asset_with_existing_check(
+/// An asset that is going to be analyzed, see [`prepare_asset`].
+#[derive(Debug)]
+pub struct PreparedAsset {
+    asset_id: Uuid,
+    image_data: Bytes,
+    /// The human-written description to keep, if any.
+    existing_description: Option<String>,
+}
+
+/// The first half of the work on an asset, the same in every mode; [`analyze_asset`] is the second.
+///
+/// Checks the overwrite policy, waits for Immich's machine learning if asked to, and downloads the
+/// thumbnail.
+///
+/// The thumbnail is only downloaded when the asset is going to be analyzed, so skipped assets cost
+/// a single metadata request.
+///
+/// # Errors
+/// A skipped asset ends in an error that is not a failure: [`AnalysisError::AlreadyProcessed`]
+/// when the overwrite policy keeps its description, and [`AnalysisError::PermanentlyRejected`]
+/// when it was blocked before. Any failure of the policy check or the download is propagated.
+pub async fn prepare_asset(
     ctx: &ProcessingContext<'_>,
     asset_id: Uuid,
     thumbnail_size: ThumbnailSize,
-    progress: &Mutex<Indicator>,
-) -> Result<ImageAnalysisResult, AnalysisError> {
+) -> Result<PreparedAsset, AnalysisError> {
     skip_if_checkpointed(ctx, asset_id)?;
     let existing_description =
         match check_overwrite_policy(ctx.immich_api_provider, &asset_id, ctx.overwrite_policy)
@@ -49,24 +67,32 @@ async fn process_asset_with_existing_check(
             OverwriteDecision::PreserveExisting(desc) => Some(desc),
         };
 
+    ctx.immich_api_provider.wait_for_smart_search().await;
     let image_data = ctx
         .immich_api_provider
         .get_thumbnail_bytes(&asset_id, thumbnail_size)
         .await?;
-    progress.lock().await.set_message(&rust_i18n::t!(
-        "progress.processing",
-        asset_id = ctx.immich_api_provider.asset_label(&asset_id)
-    ));
-
-    process_asset(ctx, image_data, asset_id, existing_description).await
+    Ok(PreparedAsset {
+        asset_id,
+        image_data,
+        existing_description,
+    })
 }
 
-async fn process_asset(
+/// The second half of the work on an asset: asks the model and writes its answer to Immich.
+///
+/// # Errors
+/// [`AnalysisError::PermanentlyRejected`] when the provider permanently refused the image, which is
+/// then noted in its description. Any failure of the analysis or the update is propagated.
+pub async fn analyze_asset(
     ctx: &ProcessingContext<'_>,
-    image_data: Bytes,
-    asset_id: Uuid,
-    existing_description: Option<String>,
+    asset: PreparedAsset,
 ) -> Result<ImageAnalysisResult, AnalysisError> {
+    let PreparedAsset {
+        asset_id,
+        image_data,
+        existing_description,
+    } = asset;
     let final_prompt = enrich_prompt_if_needed(ctx, &asset_id)
         .await
         .unwrap_or_else(|| ctx.prompt.to_owned());
@@ -119,7 +145,7 @@ pub fn skip_if_checkpointed(
     }
 }
 
-/// Writes `analysis` to Immich, shared by batch and monitor mode.
+/// Writes `analysis` to Immich, shared by all modes.
 ///
 /// The asset was read when it was picked, but the analysis takes a minute or more. Before
 /// writing, the description is read again and the overwrite policy re-applied, so text typed
@@ -193,7 +219,7 @@ async fn recheck_before_write(
     }
 }
 
-/// The progress message for one finished asset, shared by batch and monitor mode.
+/// The progress message for one finished asset, shared by all modes.
 ///
 /// `Finished processing: … (took 41s)`, `Skipped: …` (already described, deleted, or
 /// permanently rejected) or `Error processing …: …`.
@@ -225,6 +251,21 @@ pub const fn is_skip(err: &AnalysisError) -> bool {
             | AnalysisError::AssetNotFound { .. }
             | AnalysisError::PermanentlyRejected { .. }
     )
+}
+
+/// Runs one batch asset: both halves of the work, and the progress line between them.
+async fn process_batch_asset(
+    ctx: &ProcessingContext<'_>,
+    asset_id: Uuid,
+    thumbnail_size: ThumbnailSize,
+    progress: &Mutex<Indicator>,
+) -> Result<ImageAnalysisResult, AnalysisError> {
+    let asset = prepare_asset(ctx, asset_id, thumbnail_size).await?;
+    progress.lock().await.set_message(&rust_i18n::t!(
+        "progress.processing",
+        asset_id = ctx.immich_api_provider.asset_label(&asset_id)
+    ));
+    analyze_asset(ctx, asset).await
 }
 
 /// Processes `assets` with at most `args.max_concurrent` in flight.
@@ -293,12 +334,7 @@ pub async fn process_assets_concurrently_with_slots(
 
             let result = contain_panic(
                 asset_id,
-                process_asset_with_existing_check(
-                    &ctx,
-                    asset_id,
-                    args.thumbnail_size,
-                    &progress_clone,
-                ),
+                process_batch_asset(&ctx, asset_id, args.thumbnail_size, &progress_clone),
             )
             .await;
             let message = outcome_message(

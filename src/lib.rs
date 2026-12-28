@@ -11,13 +11,14 @@
 //! failover between hosts and retries; [`utils::build_final_description`], which merges the answer
 //! with any human-written text; and [`immich_api::ApiProvider`], which writes the result back.
 //!
-//! The main entry points are [`asset_processing::process_assets_concurrently`] for batches and
-//! [`monitor::run`] for watching newly added assets; [`args::Args`] holds the configuration for
-//! both.
+//! The main entry points are [`asset_processing::process_assets_concurrently`] for batches,
+//! [`monitor::run`] for watching newly added assets and [`api::serve`] for assets asked for over
+//! HTTP; [`args::Args`] holds the configuration for all of them.
 //!
 //! All modules are public so the individual pieces can be reused, but treat everything below the
 //! entry points as internal: those APIs may change in any release without a major version bump.
 
+pub mod api;
 pub mod args;
 pub mod asset_processing;
 pub mod circuit_breaker;
@@ -32,6 +33,7 @@ pub mod notify;
 pub mod progress;
 pub mod prompt_enricher;
 pub mod slots;
+pub mod smart_search;
 pub mod state;
 pub mod utils;
 

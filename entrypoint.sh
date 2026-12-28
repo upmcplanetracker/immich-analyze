@@ -2,7 +2,8 @@
 # Container entry point: translates IMMICH_ANALYZE_* environment variables into
 # immich-analyze command line arguments, then replaces itself with the binary.
 #
-# IMMICH_API_URL, IMMICH_API_KEY, IMMICH_ANALYZE_API_KEY,
+# IMMICH_API_URL, IMMICH_API_KEY, IMMICH_ANALYZE_API_KEY, IMMICH_ANALYZE_API_TOKEN,
+# IMMICH_ANALYZE_API_BIND, IMMICH_ANALYZE_API_MAX_ASSETS,
 # IMMICH_ANALYZE_MONITOR_RETRY_ATTEMPTS, IMMICH_ANALYZE_LIMIT_TAGS,
 # IMMICH_ANALYZE_IMMICH_TIMEOUT, IMMICH_ANALYZE_STATE_DIR and LOG_HEARTBEAT_MINUTES are
 # read from the environment by the binary itself, so they are only trimmed here.
@@ -98,7 +99,8 @@ add_switch() {
 # Every IMMICH_ANALYZE_* variable this image understands. Anything else with that
 # prefix is most likely a typo, and its setting would silently not apply.
 known_vars=(
-    IMMICH_ANALYZE_API_KEY IMMICH_ANALYZE_API_POLL_INTERVAL
+    IMMICH_ANALYZE_API_BIND IMMICH_ANALYZE_API_KEY IMMICH_ANALYZE_API_MAX_ASSETS
+    IMMICH_ANALYZE_API_POLL_INTERVAL IMMICH_ANALYZE_API_TOKEN
     IMMICH_ANALYZE_BREAKER_FAILURE_THRESHOLD IMMICH_ANALYZE_BREAKER_MAX_COOLDOWN
     IMMICH_ANALYZE_DATA_ACCESS_MODE IMMICH_ANALYZE_DISABLE_AI_WRAPPER
     IMMICH_ANALYZE_ENRICH_PROMPT IMMICH_ANALYZE_HEALTH_PORT IMMICH_ANALYZE_HOSTS
@@ -109,14 +111,17 @@ known_vars=(
     IMMICH_ANALYZE_NO_FINAL_OUTPUT IMMICH_ANALYZE_OLLAMA_HOSTS
     IMMICH_ANALYZE_OVERWRITE_EXISTING IMMICH_ANALYZE_OVERWRITE_POLICY
     IMMICH_ANALYZE_PREFLIGHT_MODEL_CHECK IMMICH_ANALYZE_PRESERVE_HUMAN
-    IMMICH_ANALYZE_PROMPT IMMICH_ANALYZE_RETRY_DELAY_SECONDS IMMICH_ANALYZE_STATE_DIR
+    IMMICH_ANALYZE_PROMPT IMMICH_ANALYZE_RETRY_DELAY_SECONDS
+    IMMICH_ANALYZE_SMART_SEARCH_POLL_INTERVAL IMMICH_ANALYZE_STATE_DIR
     IMMICH_ANALYZE_THUMBNAIL_SIZE IMMICH_ANALYZE_TIMEOUT IMMICH_ANALYZE_UNAVAILABLE_DURATION
-    IMMICH_ANALYZE_WAIT_FOR_IMMICH IMMICH_ANALYZE_WAIT_RETRY_INTERVAL
+    IMMICH_ANALYZE_WAIT_FOR_IMMICH IMMICH_ANALYZE_WAIT_FOR_SMART_SEARCH
+    IMMICH_ANALYZE_WAIT_RETRY_INTERVAL
     IMMICH_ANALYZE_WAIT_TIMEOUT
 )
 
 # --- Validation --------------------------------------------------------------
 for name in IMMICH_API_URL IMMICH_API_KEY IMMICH_ANALYZE_API_KEY \
+    IMMICH_ANALYZE_API_TOKEN IMMICH_ANALYZE_API_BIND IMMICH_ANALYZE_API_MAX_ASSETS \
     IMMICH_ANALYZE_MONITOR_RETRY_ATTEMPTS IMMICH_ANALYZE_LIMIT_TAGS \
     IMMICH_ANALYZE_IMMICH_TIMEOUT IMMICH_ANALYZE_STATE_DIR LOG_HEARTBEAT_MINUTES; do
     normalize_env "$name"
@@ -142,8 +147,9 @@ mode="${mode,,}"
 case "$mode" in
     monitor) args+=("--monitor") ;;
     combined) args+=("--combined") ;;
+    api) args+=("--api") ;;
     batch) ;; # batch is the binary's default and has no flag
-    *) die "IMMICH_ANALYZE_MODE must be one of: monitor, combined, batch (got: $mode)" ;;
+    *) die "IMMICH_ANALYZE_MODE must be one of: monitor, combined, batch, api (got: $mode)" ;;
 esac
 
 # --- Options with values -----------------------------------------------------
@@ -171,6 +177,7 @@ add_switch IMMICH_ANALYZE_NO_FINAL_OUTPUT true --no-final-output
 add_switch IMMICH_ANALYZE_IMMICH_NOTIFICATIONS true --immich-notifications
 add_switch IMMICH_ANALYZE_WAIT_FOR_IMMICH false --no-wait-for-immich
 add_switch IMMICH_ANALYZE_PREFLIGHT_MODEL_CHECK false --no-preflight-model-check
+add_switch IMMICH_ANALYZE_WAIT_FOR_SMART_SEARCH true --wait-for-smart-search
 
 # --- Numeric options ---------------------------------------------------------
 add_number IMMICH_ANALYZE_MAX_CONCURRENT --max-concurrent
@@ -185,6 +192,7 @@ add_number IMMICH_ANALYZE_BREAKER_MAX_COOLDOWN --breaker-max-cooldown
 add_number IMMICH_ANALYZE_WAIT_TIMEOUT --wait-timeout
 add_number IMMICH_ANALYZE_WAIT_RETRY_INTERVAL --wait-retry-interval
 add_number IMMICH_ANALYZE_MAX_IMAGE_SIZE --max-image-size
+add_number IMMICH_ANALYZE_SMART_SEARCH_POLL_INTERVAL --smart-search-poll-interval
 
 # Without the login of an AI host given as http://user:password@host.
 echo "Running immich-analyze with args: ${args[*]}" |
