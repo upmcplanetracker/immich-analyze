@@ -1,18 +1,14 @@
 use crate::{
     args::ThumbnailSize,
-    asset_processing::{
-        contain_panic, is_skip, outcome_message, skip_if_checkpointed, write_description,
-    },
+    asset_processing::{analyze_asset, contain_panic, is_skip, outcome_message, prepare_asset},
     config::{MonitorConfig, ProcessingContext},
     error::AnalysisError,
     health::mark_activity,
-    host_manager::{HostManager, ImageAnalysisResult},
+    host_manager::HostManager,
     immich_api::{ApiProvider, PendingAsset},
     progress::{MonitorBurst, next_check_after},
-    prompt_enricher::enrich_prompt_if_needed,
     slots::{Lane, Slots},
     state::{Checkpoint, StateDir},
-    utils::{OverwriteDecision, blocked_marker_text, check_overwrite_policy},
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use log::{debug, error, info, warn};
@@ -46,66 +42,25 @@ pub async fn process_new_asset(
 ) -> Result<(), AnalysisError> {
     let label = ctx.immich_api_provider.asset_label(&asset_id);
 
-    skip_if_checkpointed(ctx, asset_id)?;
-    let existing_description =
-        match check_overwrite_policy(ctx.immich_api_provider, &asset_id, ctx.overwrite_policy)
-            .await?
-        {
-            OverwriteDecision::Skip => return Err(AnalysisError::AlreadyProcessed { asset_id }),
-            OverwriteDecision::SkipBlocked { reason } => {
-                return Err(AnalysisError::PermanentlyRejected { asset_id, reason });
-            }
-            OverwriteDecision::AnalyzeFresh => None,
-            OverwriteDecision::PreserveExisting(desc) => Some(desc),
-        };
-
-    let image_data = ctx
-        .immich_api_provider
-        .get_thumbnail_bytes(&asset_id, thumbnail_size)
-        .await?;
+    let asset = prepare_asset(ctx, asset_id, thumbnail_size).await?;
     lock(progress).set_message(&rust_i18n::t!("progress.processing", asset_id = label));
 
-    let final_prompt = enrich_prompt_if_needed(ctx, &asset_id)
+    // Failures are logged once by the caller, together with the retry decision.
+    analyze_asset(ctx, asset)
         .await
-        .unwrap_or_else(|| ctx.prompt.to_owned());
-
-    let (analysis, rejected) = match ctx
-        .host_manager
-        .analyze_image(image_data, &final_prompt, asset_id)
-        .await
-    {
-        Ok(analysis) => (analysis, false),
-        Err(AnalysisError::ProviderRejected {
-            status, message, ..
-        }) => (
-            ImageAnalysisResult {
-                asset_id,
-                description: blocked_marker_text(status, &message),
-            },
-            true,
-        ),
-        // Logged once by the caller, together with the retry decision.
-        Err(err) => return Err(err),
-    };
-
-    write_description(ctx, &analysis, existing_description).await?;
-
-    if rejected {
-        warn!(
-            "{}",
-            rust_i18n::t!(
-                "error.permanently_rejected",
-                asset_id = label,
-                reason = analysis.description
-            )
-        );
-        Err(AnalysisError::PermanentlyRejected {
-            asset_id,
-            reason: analysis.description,
+        .map(drop)
+        .inspect_err(|err| {
+            if let AnalysisError::PermanentlyRejected { reason, .. } = err {
+                warn!(
+                    "{}",
+                    rust_i18n::t!(
+                        "error.permanently_rejected",
+                        asset_id = label,
+                        reason = reason
+                    )
+                );
+            }
         })
-    } else {
-        Ok(())
-    }
 }
 
 /// Upper bound for the retry backoff.

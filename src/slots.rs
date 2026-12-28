@@ -1,10 +1,10 @@
-//! Concurrency slots shared by combined mode's batch pass and monitor.
+//! Concurrency slots shared by combined mode's batch pass, the monitor and the HTTP API.
 //!
 //! A plain FIFO semaphore lets a burst of new uploads starve the batch pass: the monitor queues
 //! its whole burst at once, while the batch stream only asks for its next slot after one of its
 //! assets finishes, so it ends up behind the entire burst. [`Slots`] keeps one waiting line per
-//! [`Lane`] and, when both have work, hands freed slots to them in turn. A lane with nothing
-//! waiting never holds a slot back from the other, and the total stays at `--max-concurrent`.
+//! [`Lane`] and, when several have work, hands freed slots to them in turn. A lane with nothing
+//! waiting never holds a slot back from the others, and the total stays at `--max-concurrent`.
 
 use std::{
     collections::VecDeque,
@@ -19,26 +19,32 @@ pub enum Lane {
     Batch,
     /// New uploads and retries found by the monitor.
     Monitor,
+    /// Assets asked for over HTTP.
+    Request,
 }
 
 impl Lane {
-    const fn other(self) -> Self {
+    /// The lane whose turn comes after this one.
+    const fn following(self) -> Self {
         match self {
             Self::Batch => Self::Monitor,
-            Self::Monitor => Self::Batch,
+            Self::Monitor => Self::Request,
+            Self::Request => Self::Batch,
         }
     }
 }
 
 #[derive(Debug)]
 struct State {
-    /// Free slots. Only non-zero while both waiting lines are empty.
+    /// Free slots. Only non-zero while all waiting lines are empty.
     available: usize,
     /// Waiting line of [`Lane::Batch`].
     batch: VecDeque<oneshot::Sender<SlotPermit>>,
     /// Waiting line of [`Lane::Monitor`].
     monitor: VecDeque<oneshot::Sender<SlotPermit>>,
-    /// Lane that gets the next freed slot when both are waiting.
+    /// Waiting line of [`Lane::Request`].
+    request: VecDeque<oneshot::Sender<SlotPermit>>,
+    /// Lane that gets the next freed slot if it is waiting; otherwise the one following it does.
     next: Lane,
 }
 
@@ -47,11 +53,24 @@ impl State {
         match lane {
             Lane::Batch => &mut self.batch,
             Lane::Monitor => &mut self.monitor,
+            Lane::Request => &mut self.request,
         }
+    }
+
+    /// The lane that gets the next freed slot: the first one waiting, from [`Self::next`] on.
+    fn lane_in_turn(&mut self) -> Lane {
+        let mut lane = self.next;
+        if self.line(lane).is_empty() {
+            lane = lane.following();
+        }
+        if self.line(lane).is_empty() {
+            lane = lane.following();
+        }
+        lane
     }
 }
 
-/// A fixed number of slots, handed out in turn between [`Lane`]s when both are waiting.
+/// A fixed number of slots, handed out in turn between the [`Lane`]s that are waiting.
 #[derive(Debug)]
 pub struct Slots {
     state: Mutex<State>,
@@ -74,6 +93,7 @@ impl Slots {
                 available: count.max(1),
                 batch: VecDeque::new(),
                 monitor: VecDeque::new(),
+                request: VecDeque::new(),
                 next: Lane::Batch,
             }),
         })
@@ -126,12 +146,7 @@ impl Slots {
     /// gave up, or adds it to the free slots when nobody is waiting.
     fn hand_on(state: &mut State, mut permit: SlotPermit) {
         loop {
-            let preferred = state.next;
-            let lane = if state.line(preferred).is_empty() {
-                preferred.other()
-            } else {
-                preferred
-            };
+            let lane = state.lane_in_turn();
             let Some(sender) = state.line(lane).pop_front() else {
                 // Nobody waiting: return the slot without running `Drop` again.
                 permit.slots = None;
@@ -140,7 +155,7 @@ impl Slots {
             };
             match sender.send(permit) {
                 Ok(()) => {
-                    state.next = lane.other();
+                    state.next = lane.following();
                     return;
                 }
                 // That waiter gave up (its future was dropped); try the next one.
@@ -278,6 +293,43 @@ mod tests {
         }
         assert_eq!(served, 6);
         assert_eq!(slots.available(), 2);
+    }
+
+    /// Someone waits for an asset asked for over HTTP: it must not queue behind the whole batch
+    /// pass or a burst of uploads.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_waits_for_two_other_assets_at_most() {
+        let slots = Slots::new(1);
+        let (order_tx, mut order_rx) = mpsc::unbounded_channel();
+        let blocker = slots.acquire(Lane::Batch).await;
+        let mut tasks = Vec::new();
+        for lane in [Lane::Batch, Lane::Monitor].repeat(20) {
+            tasks.push(tokio::spawn(take_slot(
+                Arc::clone(&slots),
+                lane,
+                order_tx.clone(),
+                Duration::from_secs(1),
+            )));
+        }
+        tokio::task::yield_now().await;
+        tasks.push(tokio::spawn(take_slot(
+            Arc::clone(&slots),
+            Lane::Request,
+            order_tx.clone(),
+            Duration::from_secs(1),
+        )));
+        tokio::task::yield_now().await;
+        drop((blocker, order_tx));
+        for task in tasks {
+            task.await.expect("task finished");
+        }
+        let mut order = Vec::new();
+        while let Some(lane) = order_rx.recv().await {
+            order.push(lane);
+        }
+        let position = order.iter().position(|lane| *lane == Lane::Request);
+        assert!(position.is_some_and(|place| place <= 2), "{order:?}");
+        assert_eq!(slots.available(), 1);
     }
 
     /// A waiter that gives up keeps no slot: the slot goes to the next one in line.

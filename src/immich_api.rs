@@ -3,6 +3,7 @@ use crate::{
     circuit_breaker::exponential,
     error::{AnalysisError, Subject},
     health::{mark_activity, sleep_with_heartbeat},
+    smart_search::{Pause, Work, jobs_left},
     utils::{default_headers, excerpt, format_error_chain, without_login},
 };
 use bytes::Bytes;
@@ -680,6 +681,8 @@ pub struct ApiProvider {
     /// Keys (by index) that lack a permission in [`REQUIRED_PERMISSIONS`], filled by
     /// [`Self::check_key_permissions`]. Their assets are left out of every listing.
     unusable_keys: Arc<Mutex<HashSet<usize>>>,
+    /// Pause for Immich's machine learning, see [`Self::with_smart_search_wait`].
+    smart_search_wait: Option<Arc<Pause>>,
 }
 
 /// [`ApiProvider::clock_offset_ms`] before any `Date` header was seen.
@@ -799,7 +802,75 @@ impl ApiProvider {
             lists_by_cursor: Arc::default(),
             updates_with_put: Arc::default(),
             unusable_keys: Arc::default(),
+            smart_search_wait: None,
         })
+    }
+
+    /// Makes [`Self::wait_for_smart_search`] wait, asking Immich every `poll_interval`.
+    #[must_use]
+    pub fn with_smart_search_wait(mut self, poll_interval: Duration) -> Self {
+        self.smart_search_wait = Some(Arc::new(Pause::new(poll_interval)));
+        self
+    }
+
+    /// Waits until Immich's machine learning has nothing left to do. Returns at once without
+    /// [`Self::with_smart_search_wait`].
+    pub async fn wait_for_smart_search(&self) {
+        if let Some(wait) = &self.smart_search_wait {
+            wait.until_idle(|| self.machine_learning_work()).await;
+        }
+    }
+
+    /// Logs whether that wait works with the keys given.
+    pub async fn check_smart_search_wait(&self) {
+        if let Some(wait) = &self.smart_search_wait {
+            wait.report(&self.machine_learning_work().await);
+        }
+    }
+
+    /// Asks Immich how much its machine learning queues have left, with each key until one may.
+    pub async fn machine_learning_work(&self) -> Work {
+        let mut refused = None;
+        let mut unclear = None;
+        // The second is the older one, deprecated since Immich 2.4; it also takes `job.read`.
+        for path in ["/api/queues", "/api/jobs"] {
+            let Ok(url) = self.endpoint(path) else {
+                continue;
+            };
+            for client in &self.clients {
+                let reply = client.get(url.clone()).send().await;
+                mark_activity();
+                match reply {
+                    Ok(response) if response.status().is_success() => {
+                        match response.json::<Value>().await {
+                            Ok(answer) => match jobs_left(&answer) {
+                                Some(jobs) => return Work::Left(jobs),
+                                None => unclear = Some(format!("unexpected answer to {path}")),
+                            },
+                            Err(err) => unclear = Some(format_error_chain(&err)),
+                        }
+                    }
+                    Ok(response)
+                        if matches!(
+                            response.status(),
+                            StatusCode::UNAUTHORIZED
+                                | StatusCode::FORBIDDEN
+                                | StatusCode::NOT_FOUND
+                        ) =>
+                    {
+                        // The refusal of the first address names the permission to add.
+                        let status = response.status();
+                        refused.get_or_insert_with(|| format!("HTTP {status} for {path}"));
+                    }
+                    Ok(response) => unclear = Some(format!("HTTP {}", response.status())),
+                    Err(err) => unclear = Some(format_error_chain(&err)),
+                }
+            }
+        }
+        match (unclear, refused) {
+            (None, Some(reason)) => Work::Refused(reason),
+            (reason, _) => Work::Unclear(reason.unwrap_or_default()),
+        }
     }
 
     /// Retries transient Immich failures of idempotent requests (reads and description
