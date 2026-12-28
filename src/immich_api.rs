@@ -3,7 +3,7 @@ use crate::{
     circuit_breaker::exponential,
     error::{AnalysisError, Subject},
     health::{mark_activity, sleep_with_heartbeat},
-    utils::{default_headers, format_error_chain, without_login},
+    utils::{default_headers, excerpt, format_error_chain, without_login},
 };
 use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -501,19 +501,6 @@ fn not_immich(asset_id: Option<Uuid>, status: StatusCode, body: &str) -> Analysi
             excerpt(body)
         ),
     }
-}
-
-/// The start of an answer, for log lines; error pages can be long.
-fn excerpt(body: &str) -> String {
-    const LIMIT: usize = 200;
-    let text = body.trim();
-    if text.is_empty() {
-        return "empty answer".to_owned();
-    }
-    text.char_indices().nth(LIMIT).map_or_else(
-        || text.to_owned(),
-        |(end, _)| format!("{}…", text.get(..end).unwrap_or_default()),
-    )
 }
 
 /// Response of `GET /api/users/me` (only the field used for log labels).
@@ -1324,7 +1311,7 @@ impl ApiProvider {
         Err(AnalysisError::HttpError {
             status,
             subject: Subject::Notification,
-            response: read_error_body(response).await,
+            response: excerpt(&read_error_body(response).await),
         })
     }
 
@@ -1409,7 +1396,7 @@ impl ApiProvider {
                         AnalysisError::HttpError {
                             status,
                             subject: Subject::Asset(*asset_id),
-                            response: body,
+                            response: excerpt(&body),
                         },
                         not_found,
                     );
@@ -1859,7 +1846,7 @@ impl ApiProvider {
             return Err(AnalysisError::HttpError {
                 status,
                 subject: Subject::AssetsList,
-                response: answer,
+                response: excerpt(&answer),
             });
         }
         read_json(response, Subject::AssetsList).await

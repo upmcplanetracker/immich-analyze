@@ -14,22 +14,34 @@ use immich_analyze::{
     progress::format_duration,
     slots::Slots,
     state::{Checkpoint, StateDir, needs_checkpoint, pass_fingerprint},
-    utils::{default_headers, format_error_chain, init_logger, validate_args},
+    utils::{default_headers, format_error_chain, hide_in_logs, init_logger, validate_args},
 };
 use log::{error, info, warn};
 use tokio::signal::unix::{SignalKind, signal};
 
-use std::{error::Error, fs::File, num::NonZeroU32, sync::Arc, time::Duration};
+use std::{error::Error, fs::File, num::NonZeroU32, process::ExitCode, sync::Arc, time::Duration};
 
 rust_i18n::i18n!("locales", fallback = "en");
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
-    // Timestamped logging for everything, including the user-facing messages below.
+async fn main() -> ExitCode {
+    // Timestamped logging for everything, including the reason the app stops: returning an error
+    // from `main` would print it past the logger, which masks keys.
     init_logger();
+    match start().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            error!("{err}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
+/// Reads the settings and runs the app until it is done or told to stop.
+async fn start() -> Result<(), Box<dyn Error>> {
     let mut args = Args::parse();
     args.normalize();
+    hide_in_logs(args.immich_api_keys.iter().chain(&args.api_key));
 
     validate_args(&args)?;
 
@@ -212,7 +224,6 @@ async fn run(args: &Args) -> Result<(), Box<dyn Error>> {
             "error.model_preflight_check_failed",
             error = err.user_message()
         );
-        error!("{message}");
         return Err(message.into());
     }
 
@@ -345,7 +356,6 @@ async fn run_combined_mode(
         finished = &mut batch_handle => if let Err(err) = finished {
             let message =
                 rust_i18n::t!("error.batch_mode_failed", error = format_error_chain(&err));
-            error!("{message}");
             return Err(message.into());
         },
     }

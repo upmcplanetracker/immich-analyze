@@ -2,6 +2,20 @@
 
 Breaking changes and security fixes, newest first. For everything else, see the [releases](https://github.com/upmcplanetracker/immich-analyze/releases).
 
+## v1.5.9
+
+No breaking changes. When the app stops because of an error, the reason is now a normal log line with time and level; it was a second, differently formatted `Error: …` line before.
+
+**Security**
+
+- An API key could end up in the log if an AI server or proxy quoted the key it refused: its answer was logged as it came. Your Immich and AI keys are now replaced with `[redacted]`. If you have shared logs that show your key this way, change it.
+- An Immich user name or a server's error message with a line break in it could fake a log line, and one with terminal codes could clear the screen. Extra lines are now indented, and such codes are left out.
+- An error page from an AI server was logged in full with every retry. Only the first 500 characters are now.
+
+**Fixed**
+
+- With `IMMICH_ANALYZE_THUMBNAIL_SIZE=fullsize`, portrait photos could reach the model sideways, because phones store them that way and note the rotation separately. They are turned upright first. `thumbnail` and `preview` were always fine.
+
 ## v1.5.7
 
 No breaking changes.

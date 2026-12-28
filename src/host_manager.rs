@@ -7,7 +7,7 @@ use crate::{
     error::{AnalysisError, Subject},
     health::{mark_activity, sleep_with_heartbeat},
     utils::{
-        ProviderMessageClass, classify_provider_message, clean_ai_text, closest_name,
+        ProviderMessageClass, classify_provider_message, clean_ai_text, closest_name, excerpt,
         format_error_chain, image_bytes_to_png_base64, is_model_served,
     },
 };
@@ -738,7 +738,10 @@ impl HostManager {
                             let response_text = response.text().await.unwrap_or_default();
                             error!(
                                 "{:?} HTTP error {} for {}: {}",
-                                self.interface, status, asset_id, response_text
+                                self.interface,
+                                status,
+                                asset_id,
+                                excerpt(&response_text)
                             );
                             let error = if matches!(
                                 status,
@@ -759,7 +762,7 @@ impl HostManager {
                                 AnalysisError::HttpError {
                                     status,
                                     subject: Subject::Asset(asset_id),
-                                    response: response_text,
+                                    response: excerpt(&response_text),
                                 }
                             };
                             if error.is_retryable() {
@@ -984,7 +987,7 @@ impl HostManager {
                 return HostCheck::Failed(AnalysisError::HttpError {
                     status,
                     subject: Subject::ModelsList,
-                    response: response.text().await.unwrap_or_default(),
+                    response: excerpt(&response.text().await.unwrap_or_default()),
                 });
             }
             Err(err) => {
@@ -1044,7 +1047,7 @@ impl HostManager {
             Ok(response) => HostCheck::Failed(AnalysisError::HttpError {
                 status: response.status(),
                 subject: Subject::TestCompletion,
-                response: response.text().await.unwrap_or_default(),
+                response: excerpt(&response.text().await.unwrap_or_default()),
             }),
             Err(err) => HostCheck::Failed(AnalysisError::HttpClientError {
                 asset_id: None,
