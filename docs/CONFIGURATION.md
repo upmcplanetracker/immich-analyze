@@ -4,7 +4,7 @@ Everything beyond the quick start. [Back to the README](../README.md).
 
 ## Changes from original repo
 
-Compared on **December 25, 2026** with [timasoft/immich-analyze](https://github.com/timasoft/immich-analyze) at `e237756` (December 25, 2026; latest release v0.8.0). The fork's version is **v1.5.7**; the two number their versions separately. This fork started from v0.6.1 in November 2026 and has been developed separately since, so both have things the other lacks.
+Compared on **December 28, 2026** with [timasoft/immich-analyze](https://github.com/timasoft/immich-analyze) at `1be6b83` (December 27, 2026; latest release v0.8.0). The fork's version is **v1.5.9**; the two number their versions separately. This fork started from v0.6.1 in November 2026 and has been developed separately since, so both have things the other lacks.
 
 | | Original | This fork |
 |---|---|---|
@@ -19,7 +19,9 @@ Compared on **December 25, 2026** with [timasoft/immich-analyze](https://github.
 | Image sent to the model | `preview` by default | `thumbnail` by default (faster) |
 | Long tag lists in the prompt | Sent in full | Limited (`IMMICH_ANALYZE_LIMIT_TAGS`) |
 | Logs | Mixed: some lines without a time or level | Time and level on every line, optional heartbeat |
-| Secrets | In v0.6.1, where this fork started: the Immich key goes along when Immich's address redirects to another host | Never sent to another host; a login in an AI host's URL is masked in the logs |
+| Secrets | In v0.6.1, where this fork started: the Immich key goes along when Immich's address redirects to another host | Never sent to another host; API keys and a login in an AI host's URL are masked in the logs |
+| Names and error messages from other servers in the logs | Written as they are: a line break can fake a log line, and an error page is logged in full | Extra lines are indented, terminal codes removed, long error pages cut |
+| Rotated photos with `fullsize` | The model sees them sideways | Turned upright first |
 | Image formats | JPEG XL, which Immich 4 can use for its thumbnails, can't be read: every photo fails | JPEG XL works; decoders for formats Immich never sends are left out |
 | Immich bell notifications | No | Optional |
 
@@ -28,6 +30,7 @@ Compared on **December 25, 2026** with [timasoft/immich-analyze](https://github.
 | Feature | What it does | Settings |
 |---|---|---|
 | [On-demand HTTP API](https://github.com/timasoft/immich-analyze/blob/main/docs/api-mode.md) | Another program sends asset IDs or Immich links to `POST /analyze` (with a token) and gets the descriptions back. Can run next to the batch pass and the monitor. | `--api`, `IMMICH_ANALYZE_API_*`, `IMMICH_ANALYZE_QUEUE_CAPACITY` |
+| Mistral | Mistral's cloud API as a fourth interface, next to Ollama, llama.cpp and OpenRouter. Not in a release yet. | `IMMICH_ANALYZE_INTERFACE=mistral` |
 | Wait for Smart Search | Pauses analysis while Immich's Smart Search queue has work, for when both share a GPU. Needs an API key with `job.read`. For what this fork does instead, see [Failing hosts and shared GPUs](#failing-hosts-and-shared-gpus). | `IMMICH_ANALYZE_WAIT_FOR_SMART_SEARCH`, `IMMICH_ANALYZE_SMART_SEARCH_*` |
 | Russian messages | Interface language, English or Russian. Removed here. | `IMMICH_ANALYZE_LANG` |
 | Nix | Flake to build and run it. Removed here. | |
@@ -328,7 +331,7 @@ INFO  Monitor: heartbeat: idle, no new uploads for 1h 00m; still watching (check
 INFO  Monitor: heartbeat: still working, 2/5 done (checking every 10s, next check in 3s at 2026-12-14 17:47:01; next log update by 2026-12-14 18:46:58)
 ```
 
-So unless the heartbeat is off, a longer silence means the container needs a look. At the end of a library pass, the app lists the failed and blocked assets (the first 100 of each), counts the described and skipped ones, and prints the statistics. The descriptions themselves are in Immich, and `RUST_LOG=debug` lists everything that was left out. Bursts of more than 50 new uploads show skips in the progress line only, like the library pass. `RUST_LOG=debug` adds request details. API keys are never logged.
+So unless the heartbeat is off, a longer silence means the container needs a look. At the end of a library pass, the app lists the failed and blocked assets (the first 100 of each), counts the described and skipped ones, and prints the statistics. The descriptions themselves are in Immich, and `RUST_LOG=debug` lists everything that was left out. Bursts of more than 50 new uploads show skips in the progress line only, like the library pass. `RUST_LOG=debug` adds request details. API keys are never logged: if an AI server quotes yours in an error message, it is replaced with `[redacted]`. An indented line belongs to the message above it.
 
 ## Failing hosts and shared GPUs
 

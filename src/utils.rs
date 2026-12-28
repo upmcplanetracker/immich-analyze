@@ -6,7 +6,7 @@ use crate::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use image::DynamicImage;
+use image::{DynamicImage, ImageDecoder as _, ImageReader, metadata::Orientation};
 use log::{debug, error, warn};
 use regex::Regex;
 use reqwest::{
@@ -130,6 +130,23 @@ fn enable_jpeg_xl() {
     });
 }
 
+/// Decodes an image and turns it the way it is meant to be seen.
+///
+/// Phones store portrait photos sideways and note the rotation in the EXIF data, which the PNG for
+/// the model doesn't have. Immich has already turned its thumbnails and previews; with
+/// `fullsize` it can send the original.
+fn decode_upright(image_data: &[u8]) -> image::ImageResult<DynamicImage> {
+    let mut decoder = ImageReader::new(Cursor::new(image_data))
+        .with_guessed_format()?
+        .into_decoder()?;
+    // `ImageReader::decode` checks this; `into_decoder` doesn't. A small file can claim to be huge.
+    image::Limits::default().reserve(decoder.total_bytes())?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    Ok(image)
+}
+
 /// Whether `image_data` is an AVIF file, which cannot be decoded here.
 fn is_avif(image_data: &[u8]) -> bool {
     matches!(image_data.get(4..12), Some(b"ftypavif" | b"ftypavis"))
@@ -151,15 +168,14 @@ pub fn image_bytes_to_png_base64(
         return Err(AnalysisError::EmptyFile { asset_id });
     }
     enable_jpeg_xl();
-    let decoded =
-        image::load_from_memory(&image_data).map_err(|err| AnalysisError::ProcessingError {
-            asset_id,
-            error: if is_avif(&image_data) {
-                "Immich sent an AVIF original, which cannot be read here; use the thumbnail or preview size".to_owned()
-            } else {
-                format_error_chain(&err)
-            },
-        })?;
+    let decoded = decode_upright(&image_data).map_err(|err| AnalysisError::ProcessingError {
+        asset_id,
+        error: if is_avif(&image_data) {
+            "Immich sent an AVIF original, which cannot be read here; use the thumbnail or preview size".to_owned()
+        } else {
+            format_error_chain(&err)
+        },
+    })?;
     drop(image_data);
     // A high dynamic range JPEG XL decodes to floating point, which PNG has no room for.
     let image = match decoded {
@@ -409,6 +425,73 @@ pub fn redact_url_credentials(text: &str) -> Cow<'_, str> {
         .replace_all(text, "${1}[redacted]@")
 }
 
+/// API keys that must not show up in the log, see [`hide_in_logs`].
+static LOG_SECRETS: OnceLock<Vec<String>> = OnceLock::new();
+
+/// Shorter values would mask ordinary words; real keys are far longer.
+const MIN_SECRET_LENGTH: usize = 8;
+
+/// Masks `secrets` in every log line from now on. Some AI servers and proxies quote a refused
+/// key in their answer, which is logged. Only the first call counts.
+pub fn hide_in_logs<'a>(secrets: impl IntoIterator<Item = &'a String>) {
+    let mut known: Vec<String> = secrets
+        .into_iter()
+        .filter(|secret| secret.len() >= MIN_SECRET_LENGTH)
+        .cloned()
+        .collect();
+    // Longest first, so a key that contains another is masked as a whole.
+    known.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    // A second call can only come from a test in the same process.
+    let _: Result<(), Vec<String>> = LOG_SECRETS.set(known);
+}
+
+/// `raw` as it goes into the log: without `secrets` and logins in URLs, and harmless to show.
+///
+/// User names and error answers come from other servers. Every line after the first is indented,
+/// so a line break in one can't fake a log line, and control characters and direction marks, which
+/// can clear or rewrite a terminal, are taken out.
+#[must_use]
+pub fn log_text(raw: &str, secrets: &[String]) -> String {
+    let mut masked = redact_url_credentials(raw).into_owned();
+    for secret in secrets {
+        masked = masked.replace(secret.as_str(), "[redacted]");
+    }
+    let mut text = String::with_capacity(masked.len());
+    for chr in masked.trim_end().chars() {
+        match chr {
+            '\n' => text.push_str("\n    "),
+            // Tab, line and paragraph separator.
+            '\t' | '\u{2028}' | '\u{2029}' => text.push(' '),
+            // Soft hyphen, zero-width space, direction marks, word joiner, BOM.
+            '\u{ad}'
+            | '\u{61c}'
+            | '\u{200b}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}' => {}
+            _ if chr.is_control() => {}
+            _ => text.push(chr),
+        }
+    }
+    text
+}
+
+/// The start of an answer, for log lines and error messages; error pages can be long.
+#[must_use]
+pub fn excerpt(body: &str) -> String {
+    const LIMIT: usize = 500;
+    let text = body.trim();
+    if text.is_empty() {
+        return "empty answer".to_owned();
+    }
+    text.char_indices().nth(LIMIT).map_or_else(
+        || text.to_owned(),
+        |(end, _)| format!("{}…", text.get(..end).unwrap_or_default()),
+    )
+}
+
 /// A mistyped address for an error message, without anything that could be a login.
 #[must_use]
 pub fn without_login(address: &str) -> &str {
@@ -420,7 +503,7 @@ pub fn without_login(address: &str) -> &str {
 /// Every line is prefixed with a local timestamp with UTC offset (millisecond precision),
 /// e.g. `2026-11-28 16:40:12.345 -05:00 INFO  message`. The time zone comes from `TZ` (or
 /// `/etc/localtime`), falling back to UTC. `debug`/`trace` lines also name the emitting module.
-/// Passwords in URLs are masked, see [`redact_url_credentials`].
+/// Passwords and keys are masked and text from outside is made harmless, see [`log_text`].
 ///
 /// Output goes to stdout. The level filter is read from `RUST_LOG` and defaults to `info`, so
 /// the user-facing progress messages are shown without any configuration.
@@ -434,8 +517,10 @@ pub fn init_logger() {
             let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f %:z");
             let style = buf.default_level_style(record.level());
             let level = record.level();
-            let raw = record.args().to_string();
-            let message = redact_url_credentials(&raw);
+            let message = log_text(
+                &record.args().to_string(),
+                LOG_SECRETS.get().map_or(&[], Vec::as_slice),
+            );
             if level <= log::Level::Info {
                 writeln!(buf, "{timestamp} {style}{level:<5}{style:#} {message}")
             } else {

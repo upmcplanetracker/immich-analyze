@@ -9,8 +9,8 @@ use immich_analyze::{
     utils::{
         BLOCKED_MARKER_PREFIX, OverwriteDecision, ProviderMessageClass, blocked_marker_text,
         build_final_description, check_overwrite_policy, classify_provider_message, closest_name,
-        default_headers, extract_blocked_reason, format_error_chain, get_ai_block_pattern,
-        human_text, image_bytes_to_png_base64, is_model_served, merge_ai_block,
+        default_headers, excerpt, extract_blocked_reason, format_error_chain, get_ai_block_pattern,
+        human_text, image_bytes_to_png_base64, is_model_served, log_text, merge_ai_block,
         redact_url_credentials, validate_args,
     },
 };
@@ -368,6 +368,20 @@ fn image_bytes_to_png_base64_encodes_a_png() {
 }
 
 #[test]
+fn a_small_file_that_claims_to_be_huge_is_refused() {
+    // Only the headers of a 24-bit BMP, 40000 pixels wide and high.
+    let mut data = b"BM\0\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0".to_vec();
+    data.extend(40_000_u32.to_le_bytes());
+    data.extend(40_000_u32.to_le_bytes());
+    data.extend(b"\x01\0\x18\0");
+    data.extend([0; 24]);
+
+    let err = image_bytes_to_png_base64(Bytes::from(data), Uuid::from_u128(1), 0)
+        .expect_err("needs 4.5 GB");
+    assert!(err.to_string().contains("limit"), "{err}");
+}
+
+#[test]
 fn image_bytes_to_png_base64_downscales_the_longest_edge() {
     let encoded =
         image_bytes_to_png_base64(png_bytes(64, 32), Uuid::from_u128(1), 16).expect("valid image");
@@ -586,4 +600,80 @@ fn a_mistyped_address_is_reported_without_its_login() {
         error.contains("immich") && !error.contains("hunter2"),
         "{error}"
     );
+}
+
+#[test]
+fn text_from_outside_stays_inside_its_log_line() {
+    let forged =
+        "Eve\n2026-12-28 09:00:00.000 -05:00 ERROR fake\r\n\u{1b}[2J\u{202e}x\u{2028}y\u{0}";
+    let line = log_text(&format!("Immich key #1 belongs to {forged}"), &[]);
+    assert_eq!(
+        line,
+        "Immich key #1 belongs to Eve\n    2026-12-28 09:00:00.000 -05:00 ERROR fake\n    [2Jx y"
+    );
+    for harmless in [
+        "INFO      Finished processing: [Zoë 家族] 82e3… (took 40s)",
+        "👨\u{200d}👩\u{200d}👧 می\u{200c}خواهم",
+        "",
+    ] {
+        assert_eq!(log_text(harmless, &[]), harmless);
+    }
+}
+
+#[test]
+fn keys_quoted_by_a_server_are_masked_in_the_log() {
+    let keys = ["sk-long-key-1234567".to_owned(), "sk-long-key".to_owned()];
+    assert_eq!(
+        log_text(
+            "Received API Key = sk-long-key-1234567 from http://a:b@h/",
+            &keys
+        ),
+        "Received API Key = [redacted] from http://[redacted]@h/"
+    );
+}
+
+#[test]
+fn long_error_pages_are_shortened() {
+    assert_eq!(excerpt("  \n"), "empty answer");
+    assert_eq!(excerpt(" short "), "short");
+    let page = "é".repeat(5000);
+    assert_eq!(excerpt(&page).chars().count(), 501);
+}
+
+/// A 32x16 JPEG, red on the left and blue on the right, with an EXIF orientation.
+fn jpeg_with_orientation(orientation: u8) -> Bytes {
+    let picture = image::RgbImage::from_fn(32, 16, |x, _| {
+        image::Rgb(if x < 16 { [250, 0, 0] } else { [0, 0, 250] })
+    });
+    let mut encoded = Vec::new();
+    picture
+        .write_to(&mut Cursor::new(&mut encoded), image::ImageFormat::Jpeg)
+        .expect("in-memory JPEG encoding works");
+    // SOI, then an APP1 segment holding a TIFF header with one tag: 0x0112, SHORT, 1 value.
+    let mut data = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x22];
+    data.extend_from_slice(b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0");
+    data.extend_from_slice(&[orientation, 0, 0, 0, 0, 0, 0]);
+    data.extend(encoded.into_iter().skip(2));
+    Bytes::from(data)
+}
+
+#[test]
+fn a_photo_stored_sideways_is_sent_upright() {
+    let sent = |orientation| {
+        let encoded =
+            image_bytes_to_png_base64(jpeg_with_orientation(orientation), Uuid::from_u128(1), 0)
+                .expect("valid image");
+        let raw = STANDARD.decode(encoded).expect("valid base64");
+        image::load_from_memory(&raw).expect("a PNG").into_rgb8()
+    };
+    let is_red = |pixel: &image::Rgb<u8>| pixel.0[0] > 200 && pixel.0[2] < 50;
+
+    let plain = sent(1);
+    assert_eq!(plain.dimensions(), (32, 16));
+    assert!(is_red(plain.get_pixel(2, 8)));
+
+    // 6: turn it 90 degrees clockwise, so the left side ends up at the top.
+    let turned = sent(6);
+    assert_eq!(turned.dimensions(), (16, 32));
+    assert!(is_red(turned.get_pixel(8, 2)) && !is_red(turned.get_pixel(8, 29)));
 }
