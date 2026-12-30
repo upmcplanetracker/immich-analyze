@@ -2,6 +2,12 @@
 
 Breaking changes and security fixes, newest first. For everything else, see the [releases](https://github.com/upmcplanetracker/immich-analyze/releases).
 
+## v1.6.2
+
+No breaking changes, and the app works as before.
+
+- Documentation: `LOG_HEARTBEAT_MINUTES` was missing from the settings tables. Examples use made-up names. Compared with the original again: nothing new since December 27.
+
 ## v1.6.1
 
 No breaking changes, and the app works as before.

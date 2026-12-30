@@ -321,23 +321,23 @@ fn a_monitor_burst_shows_each_users_count_and_summarizes_them_at_the_end() {
     let now = Instant::now();
     let mut progress = MonitorBurst::new(10);
 
-    progress.add_for(Some("Eric Rickin"), 1);
+    progress.add_for(Some("Jane Miller"), 1);
     let burst = progress.burst().expect("a burst started");
     assert_eq!(
         burst.status_line(burst.start_time),
-        "Monitor [  0%] 0/1 (0s, ETA: …) - Eric Rickin 0/1"
+        "Monitor [  0%] 0/1 (0s, ETA: …) - Jane Miller 0/1"
     );
 
     // A second user's upload joins the same burst.
     progress.add_for(Some("Maria Miller"), 2);
     assert_eq!(
         progress.burst().map(|burst| burst.detail.as_str()),
-        Some("Eric Rickin 0/1, Maria Miller 0/2")
+        Some("Jane Miller 0/1, Maria Miller 0/2")
     );
 
     assert_eq!(
         progress.finish_one_for(
-            Some("Eric Rickin"),
+            Some("Jane Miller"),
             "success",
             "done a",
             now,
@@ -347,7 +347,7 @@ fn a_monitor_burst_shows_each_users_count_and_summarizes_them_at_the_end() {
     );
     assert_eq!(
         progress.burst().map(|burst| burst.detail.as_str()),
-        Some("Eric Rickin 1/1, Maria Miller 0/2")
+        Some("Jane Miller 1/1, Maria Miller 0/2")
     );
     assert_eq!(
         progress.finish_one_for(
@@ -373,7 +373,7 @@ fn a_monitor_burst_shows_each_users_count_and_summarizes_them_at_the_end() {
     assert_eq!(
         lines,
         [
-            "Monitor: Eric Rickin: 1 successful, 0 failed, 0 skipped, 0 blocked (1 total)",
+            "Monitor: Jane Miller: 1 successful, 0 failed, 0 skipped, 0 blocked (1 total)",
             "Monitor: Maria Miller: 0 successful, 1 failed, 1 skipped, 0 blocked (2 total)",
             "Monitor: all caught up, waiting for new uploads (checking every 10s, next check in 9m 58s at 2026-12-06 21:15:00; next log update by 2026-12-06 22:05:02)",
         ]
