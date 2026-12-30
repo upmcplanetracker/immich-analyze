@@ -1125,7 +1125,7 @@ impl ApiProvider {
     }
 
     /// Log label for `key`: its 1-based number plus the owner's name once known,
-    /// e.g. `1 (Eric)` or just `2`. Never contains the key itself.
+    /// e.g. `1 (Jane)` or just `2`. Never contains the key itself.
     #[must_use]
     pub fn key_label(&self, key: usize) -> String {
         let number = key.saturating_add(1);
@@ -1162,7 +1162,7 @@ impl ApiProvider {
     }
 
     /// `asset_id` prefixed with its owner for log lines, e.g.
-    /// `[Eric Rickin] 944b4553-bba4-427d-9429-9ca94a76858f`; the bare ID when
+    /// `[Jane Miller] 944b4553-bba4-427d-9429-9ca94a76858f`; the bare ID when
     /// [`Self::asset_owner_label`] has nothing to add.
     #[must_use]
     pub fn asset_label(&self, asset_id: &Uuid) -> String {
@@ -1231,7 +1231,7 @@ impl ApiProvider {
     }
 
     /// Looks up the Immich user behind every key via `GET /api/users/me`, so log lines can
-    /// name the person (`key #1 (Eric)`). Best-effort: a key whose lookup fails — typically
+    /// name the person (`key #1 (Jane)`). Best-effort: a key whose lookup fails — typically
     /// because it lacks the `user.read` permission — keeps its plain number.
     pub async fn resolve_key_names(&self) {
         let Ok(url) = self.endpoint("/api/users/me") else {

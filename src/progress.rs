@@ -101,7 +101,7 @@ pub struct Indicator {
     /// When the status line was last logged, for [`Self::inc_quiet`].
     pub last_display: Option<Instant>,
     /// Text appended to the status line after a dash (monitor mode: the count per user, e.g.
-    /// `Eric 1/3, Maria 0/2`), empty for none.
+    /// `Jane 1/3, Maria 0/2`), empty for none.
     pub detail: String,
 }
 
@@ -317,7 +317,7 @@ impl MonitorBurst {
             .1
     }
 
-    /// `Eric 1/3, Maria 0/2`: finished and queued per user, empty with one API key.
+    /// `Jane 1/3, Maria 0/2`: finished and queued per user, empty with one API key.
     fn owner_detail(&self) -> String {
         self.owners
             .iter()
@@ -400,7 +400,7 @@ impl MonitorBurst {
     }
 
     /// One line per user for the burst that just ended, e.g.
-    /// `Monitor: Eric Rickin: 2 successful, 0 failed, 1 skipped, 0 blocked (3 total)`.
+    /// `Monitor: Jane Miller: 2 successful, 0 failed, 1 skipped, 0 blocked (3 total)`.
     fn owner_summary(&self) -> Vec<String> {
         self.owners
             .iter()

@@ -4,7 +4,7 @@ Everything beyond the quick start. [Back to the README](../README.md).
 
 ## Changes from original repo
 
-Compared on **December 28, 2026** with [timasoft/immich-analyze](https://github.com/timasoft/immich-analyze) at `1be6b83` (December 27, 2026; latest release v0.8.0). The fork's version is **v1.6.1**; the two number their versions separately. This fork started from v0.6.1 in November 2026 and has been developed separately since, so both have things the other lacks.
+Compared on **December 30, 2026** with [timasoft/immich-analyze](https://github.com/timasoft/immich-analyze) at `1be6b83` (December 27, 2026; latest release v0.8.0). The fork's version is **v1.6.2**; the two number their versions separately. This fork started from v0.6.1 in November 2026 and has been developed separately since, so both have things the other lacks.
 
 | | Original | This fork |
 |---|---|---|
@@ -220,6 +220,7 @@ The default prompt is: *Create a detailed description for the image for proper i
 |---|---|---|
 | `TZ` | Time zone for log timestamps, e.g. `America/New_York` | UTC |
 | `RUST_LOG` | `error`, `warn`, `info` or `debug` | `info` |
+| `LOG_HEARTBEAT_MINUTES` | Monitor and combined mode: minutes without log output before a heartbeat line shows the app is alive (0 = off), see [Logs](#logs) | `60` |
 | `IMMICH_ANALYZE_NO_FINAL_OUTPUT` | Skip the results list and statistics at the end of the library pass | `false` |
 | `IMMICH_ANALYZE_HEALTH_PORT` | Health endpoint port (0 = off) | `3000` |
 
@@ -352,7 +353,7 @@ Assets with many tags could make the prompt too long, so the tag line is limited
 With `IMMICH_ANALYZE_IMMICH_NOTIFICATIONS=true`, the app posts a notification to the bell in Immich's web UI when a pass over the library finishes:
 
 - Each user whose photos got a description sees their own count, e.g. *391 of your photos and videos got an AI description (3 failed). The pass took 4h 05m.*
-- The admin also sees the totals: *All users: 1203 described, 3 failed (Eric: 812, Maria: 391).*
+- The admin also sees the totals: *All users: 1203 described, 3 failed (Jane: 812, Maria: 391).*
 - Nothing is sent if no photo got a description. New uploads picked up between passes don't send notifications.
 
 Immich only lets admins create notifications. One key must therefore belong to an admin and have `notification.create`, and that key sends the notifications for everyone. Each key also needs `user.read`. At startup, the log says which key will send them, or warns that none can.
@@ -372,14 +373,14 @@ New uploads are counted the same way, per batch of uploads, and the monitor says
 
 ```
 INFO  Monitor: detected 3 new asset(s) (3 in this run)
-INFO  Monitor [ 67%] 2/3 (40s, ETA: 40s) - Eric Rickin 1/2, Maria Miller 1/1
-INFO      Finished processing: [Eric Rickin] 0b9e1f2c-… (took 40s)
-INFO  Monitor: Eric Rickin: 2 successful, 0 failed, 0 skipped, 0 blocked (2 total)
+INFO  Monitor [ 67%] 2/3 (40s, ETA: 40s) - Jane Miller 1/2, Maria Miller 1/1
+INFO      Finished processing: [Jane Miller] 0b9e1f2c-… (took 40s)
+INFO  Monitor: Jane Miller: 2 successful, 0 failed, 0 skipped, 0 blocked (2 total)
 INFO  Monitor: Maria Miller: 1 successful, 0 failed, 0 skipped, 0 blocked (1 total)
 INFO  Monitor: all caught up, waiting for new uploads (checking every 10s, next check in 7s at 2026-12-14 16:47:01; next log update by 2026-12-14 17:46:54)
 ```
 
-With several API keys, the progress line also shows how many of each user's uploads are done (`Eric Rickin 1/2`), and when the batch ends the monitor prints one summary line per user. With a single key these are left out.
+With several API keys, the progress line also shows how many of each user's uploads are done (`Jane Miller 1/2`), and when the batch ends the monitor prints one summary line per user. With a single key these are left out.
 
 In monitor and combined mode, a heartbeat line is written whenever nothing else has been logged for `LOG_HEARTBEAT_MINUTES` (default 60, `0` turns it off; also `--log-heartbeat-minutes`), whether the monitor is idle or in the middle of a batch of uploads:
 
