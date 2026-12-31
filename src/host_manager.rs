@@ -1,5 +1,5 @@
 use crate::{
-    args::Interface,
+    args::{Args, Interface},
     circuit_breaker::{
         Blocked, BreakerConfig, BreakerState, CircuitBreakers, Failure, Lease, exponential, jitter,
         parse_retry_after,
@@ -7,8 +7,8 @@ use crate::{
     error::{AnalysisError, Subject},
     health::{mark_activity, sleep_with_heartbeat},
     utils::{
-        ProviderMessageClass, classify_provider_message, clean_ai_text, closest_name, excerpt,
-        format_error_chain, image_bytes_to_png_base64, is_model_served,
+        ProviderMessageClass, classify_provider_message, clean_ai_text, closest_name,
+        default_headers, excerpt, format_error_chain, image_bytes_to_png_base64, is_model_served,
     },
 };
 use bytes::Bytes;
@@ -25,6 +25,9 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use uuid::Uuid;
+
+/// First wait before the startup model check is repeated; doubles from there.
+pub const MODEL_CHECK_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub struct ImageAnalysisResult {
@@ -381,6 +384,42 @@ impl HostManager {
             api_key,
             max_image_size,
         }
+    }
+
+    /// The hosts, limits and retry settings of `args`, for `model_name`.
+    ///
+    /// # Errors
+    /// Returns reqwest's error when the HTTP client cannot be built.
+    pub fn from_args(
+        args: &Args,
+        model_name: &str,
+        max_retries: Option<NonZeroU32>,
+    ) -> Result<Self, reqwest::Error> {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(args.timeout))
+            .default_headers(default_headers())
+            .build()?;
+        // Zero would hammer a host that refuses connections as fast as the CPU allows.
+        let retry_delay = Duration::from_secs(args.retry_delay_seconds.max(1));
+        let base_cooldown = Duration::from_secs(args.unavailable_duration);
+        Ok(Self::new(
+            args.hosts.clone(),
+            args.interface,
+            client,
+            model_name.to_owned(),
+            args.timeout,
+            max_retries,
+            retry_delay,
+            base_cooldown,
+            args.api_key.clone(),
+            args.max_image_size,
+        )
+        .with_breaker_config(BreakerConfig {
+            failure_threshold: args.breaker_failure_threshold,
+            base_cooldown,
+            max_cooldown: Duration::from_secs(args.breaker_max_cooldown).max(retry_delay),
+            rate_limit_backoff: retry_delay,
+        }))
     }
 
     /// Replaces the circuit-breaker tuning. `unavailable_duration` and `retry_delay` passed to

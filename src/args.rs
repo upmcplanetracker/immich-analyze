@@ -1,4 +1,5 @@
 use crate::prompt_enricher::DEFAULT_TAG_LIMIT;
+use chrono::NaiveDate;
 use clap::{Parser, ValueEnum};
 use serde::Deserialize;
 use std::{net::SocketAddr, num::NonZeroU32, path::PathBuf};
@@ -60,6 +61,31 @@ pub struct Args {
     /// monitor and combined mode take such requests too
     #[arg(long, conflicts_with_all = ["monitor", "combined"])]
     pub api: bool,
+    /// Try mode: describe a few assets of an album or a date range, print the answers and exit.
+    /// Nothing is written to Immich. Needs --try-album, --try-from or --try-to
+    #[arg(long = "try", conflicts_with_all = ["monitor", "combined", "api"])]
+    pub try_out: bool,
+    /// With --try: the models to compare, separated by commas [default: --model-name]
+    #[arg(long, env = "IMMICH_ANALYZE_TRY_MODELS", value_delimiter = ',')]
+    pub try_models: Vec<String>,
+    /// With --try: the album, as its link in Immich, its ID or its name. The name needs a key with
+    /// the `album.read` permission
+    #[arg(long, env = "IMMICH_ANALYZE_TRY_ALBUM")]
+    pub try_album: Option<String>,
+    /// With --try: only assets taken on this day or later (2024-07-01)
+    #[arg(long, env = "IMMICH_ANALYZE_TRY_FROM", value_name = "DATE")]
+    pub try_from: Option<NaiveDate>,
+    /// With --try: only assets taken on this day or earlier (2024-07-31)
+    #[arg(long, env = "IMMICH_ANALYZE_TRY_TO", value_name = "DATE")]
+    pub try_to: Option<NaiveDate>,
+    /// With --try: how many assets to describe, spread over all that match (1 to 100)
+    #[arg(
+        long,
+        env = "IMMICH_ANALYZE_TRY_COUNT",
+        default_value_t = 5,
+        value_parser = clap::value_parser!(u32).range(1..=100)
+    )]
+    pub try_count: u32,
     /// Token that requests to POST /analyze must carry (Authorization: Bearer ...). Setting it
     /// turns the HTTP API on
     #[arg(long, env = "IMMICH_ANALYZE_API_TOKEN", hide_env_values = true)]
@@ -187,6 +213,10 @@ pub struct Args {
         )
     )]
     pub prompt: String,
+    /// Language of the descriptions, for example German. Added to the end of the prompt as an
+    /// instruction; without it, the model answers in the language of the prompt
+    #[arg(long, env = "IMMICH_ANALYZE_DESCRIPTION_LANGUAGE")]
+    pub description_language: Option<String>,
     /// Maximum number of retry attempts (0 = infinite)
     #[arg(long, default_value_t = 0)]
     pub max_retries: u32,
@@ -272,10 +302,22 @@ pub fn clean_list(values: &[String]) -> Vec<String> {
 impl Args {
     /// Normalizes the comma-separated lists read from the environment (see [`clean_list`]) and
     /// the AI key and API token: a stray line ending in the key makes every request unbuildable,
-    /// and a blank one is none. Call once after parsing, before the values are used.
+    /// and a blank one is none. Also adds the description language to the prompt, so that
+    /// everything that uses the prompt or asks whether it changed takes it into account. Call
+    /// once after parsing, before the values are used.
     pub fn normalize(&mut self) {
         self.immich_api_keys = clean_list(&self.immich_api_keys);
         self.hosts = clean_list(&self.hosts);
+        self.try_models = clean_list(&self.try_models);
+        if let Some(language) = self.description_language.take()
+            && !language.trim().is_empty()
+        {
+            self.prompt = format!(
+                "{}\n\nWrite the whole answer in {}.",
+                self.prompt,
+                language.trim()
+            );
+        }
         for secret in [&mut self.api_key, &mut self.api_token] {
             *secret = secret
                 .take()

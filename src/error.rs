@@ -6,6 +6,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Subject {
     AssetsList,
+    AlbumsList,
     ModelsList,
     TestCompletion,
     Asset(Uuid),
@@ -17,6 +18,7 @@ impl Display for Subject {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::AssetsList => f.write_str("assets list"),
+            Self::AlbumsList => f.write_str("albums list"),
             Self::ModelsList => f.write_str("models list"),
             Self::TestCompletion => f.write_str("test completion"),
             Self::Asset(asset_id) => write!(f, "asset {asset_id}"),
@@ -113,6 +115,11 @@ impl AnalysisError {
                     status = status.to_string(),
                     response = response
                 ),
+                Subject::AlbumsList => rust_i18n::t!(
+                    "error.http_error_with_details_for_albums_list",
+                    status = status.to_string(),
+                    response = response
+                ),
                 Subject::ModelsList => rust_i18n::t!(
                     "error.http_error_with_details_for_models_list",
                     status = status.to_string(),
@@ -142,6 +149,10 @@ impl AnalysisError {
             Self::JsonParsing { subject, error } => match subject {
                 Subject::AssetsList => rust_i18n::t!(
                     "error.json_parsing_with_details_for_assets_list",
+                    error = error,
+                ),
+                Subject::AlbumsList => rust_i18n::t!(
+                    "error.json_parsing_with_details_for_albums_list",
                     error = error,
                 ),
                 Subject::ModelsList => rust_i18n::t!(
@@ -312,6 +323,17 @@ impl AnalysisError {
                         ..
                     }
             )
+    }
+
+    /// Whether Immich says that the key's user cannot see what was asked for. It answers 400
+    /// (`Not found or no album.read access`) for that, whether or not it exists.
+    #[must_use]
+    pub fn is_no_access(&self) -> bool {
+        matches!(
+            self,
+            Self::HttpError { status: StatusCode::BAD_REQUEST, response, .. }
+                if response.contains("Not found or no ")
+        )
     }
 
     /// Whether an AI host's error is about that host (wrong key, model not loaded there, not

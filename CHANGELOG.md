@@ -2,6 +2,15 @@
 
 Breaking changes and security fixes, newest first. For everything else, see the [releases](https://github.com/upmcplanetracker/immich-analyze/releases).
 
+## v1.7.0
+
+No breaking changes. Nothing changes unless you use the new settings.
+
+**New**
+
+- **Try models first.** `IMMICH_ANALYZE_MODE=try` describes a few photos of an album or a date range with one or more models, prints the answers next to each other with the time each took, and writes nothing. It can run inside the running container. See [Trying models](docs/CONFIGURATION.md#trying-models).
+- **Description language.** `IMMICH_ANALYZE_DESCRIPTION_LANGUAGE=German` asks for descriptions in German, whatever the prompt. See [Description language](docs/CONFIGURATION.md#description-language).
+
 ## v1.6.2
 
 No breaking changes, and the app works as before.
