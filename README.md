@@ -2,7 +2,7 @@
 
 Writes AI descriptions for the photos and videos in your [Immich](https://immich.app) library, so you can find them with Immich's search. It uses a vision model served by **Ollama**, a **llama.cpp server**, or **OpenRouter**, and works entirely through the Immich API.
 
-> **Fork of [timasoft/immich-analyze](https://github.com/timasoft/immich-analyze).** Thank you to [timasoft](https://github.com/timasoft), who designed and built the application this fork is based on and released it as free software. This fork is maintained independently: changes aren't sent upstream and upstream releases aren't tracked, so please report problems with it here.
+> **Fork of [timasoft/immich-analyze](https://github.com/timasoft/immich-analyze).** Thank you to [timasoft](https://github.com/timasoft), who designed and built the application this fork is based on and released it as free software. This fork is maintained independently: changes aren't sent upstream and upstream releases aren't merged, so please report problems with it here.
 
 > [!WARNING]
 > **AI-written code.** I am not a programmer and don't understand Rust. The changes in this fork were 100% coded by Claude (Anthropic's AI). I take no credit for the code, so please review it with that in mind.
@@ -46,6 +46,7 @@ Breaking changes are in **[CHANGELOG.md](CHANGELOG.md)**, everything else is in 
 - [Install: Podman Quadlet, Compose, building from source](docs/CONFIGURATION.md#install)
 - [Restarts, state and clocks](docs/CONFIGURATION.md#restarts-state-and-clocks)
 - [All settings](docs/CONFIGURATION.md#settings)
+- [Trying models](docs/CONFIGURATION.md#trying-models) on a few photos before the whole library
 - [Describing chosen photos over HTTP](docs/CONFIGURATION.md#describing-chosen-photos-over-http)
 - [Several users](docs/CONFIGURATION.md#several-users) and [existing descriptions](docs/CONFIGURATION.md#existing-descriptions)
 - [Troubleshooting](docs/CONFIGURATION.md#troubleshooting) and [development](docs/CONFIGURATION.md#development)

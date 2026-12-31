@@ -64,6 +64,7 @@ expect "default mode is combined" "--combined"
 expect "monitor mode" "--monitor" IMMICH_ANALYZE_MODE=monitor
 expect "batch mode has no flag" "" IMMICH_ANALYZE_MODE=batch
 expect "api mode" "--api" IMMICH_ANALYZE_MODE=api
+expect "try mode" "--try" IMMICH_ANALYZE_MODE=Try IMMICH_ANALYZE_TRY_ALBUM=x
 expect "values with spaces stay one argument" "--combined --prompt a b c" "IMMICH_ANALYZE_PROMPT=a b c"
 expect "hosts win over the deprecated name" "--combined --hosts new" IMMICH_ANALYZE_HOSTS=new IMMICH_ANALYZE_OLLAMA_HOSTS=old
 expect "deprecated hosts name" "--combined --hosts old" IMMICH_ANALYZE_OLLAMA_HOSTS=old
@@ -97,7 +98,8 @@ expect_output "state dir is read by the binary, not warned about" 0 "--combined"
 expect_output "state dir is trimmed" 0 "ENV:IMMICH_ANALYZE_STATE_DIR=/state|" IMMICH_API_URL=u IMMICH_API_KEY=k IMMICH_ANALYZE_STATE_DIR="/state "$'\r'
 expect_output "AI key is trimmed" 0 "ENV:IMMICH_ANALYZE_API_KEY=sk|" IMMICH_API_URL=u IMMICH_API_KEY=k IMMICH_ANALYZE_API_KEY=sk$'\r'
 expect_output "the API token is trimmed" 0 "ENV:IMMICH_ANALYZE_API_TOKEN=t|" IMMICH_API_URL=u IMMICH_API_KEY=k IMMICH_ANALYZE_API_TOKEN="t "$'\r'
-expect_unset "blank settings count as unset" LOG_HEARTBEAT_MINUTES IMMICH_ANALYZE_API_TOKEN IMMICH_ANALYZE_API_BIND IMMICH_ANALYZE_API_MAX_ASSETS IMMICH_ANALYZE_LIMIT_TAGS IMMICH_ANALYZE_IMMICH_TIMEOUT IMMICH_ANALYZE_STATE_DIR
+expect_unset "blank settings count as unset" LOG_HEARTBEAT_MINUTES IMMICH_ANALYZE_API_TOKEN IMMICH_ANALYZE_API_BIND IMMICH_ANALYZE_API_MAX_ASSETS IMMICH_ANALYZE_LIMIT_TAGS IMMICH_ANALYZE_IMMICH_TIMEOUT IMMICH_ANALYZE_STATE_DIR \
+    IMMICH_ANALYZE_DESCRIPTION_LANGUAGE IMMICH_ANALYZE_TRY_ALBUM IMMICH_ANALYZE_TRY_COUNT IMMICH_ANALYZE_TRY_FROM IMMICH_ANALYZE_TRY_MODELS IMMICH_ANALYZE_TRY_TO
 expect_output "blank key" 1 "must be set" IMMICH_API_URL=u IMMICH_API_KEY=" "
 expect_output "missing credentials" 1 "must be set"
 expect_output "unknown mode" 1 "must be one of" IMMICH_API_URL=u IMMICH_API_KEY=k IMMICH_ANALYZE_MODE=nope

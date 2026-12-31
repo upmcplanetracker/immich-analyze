@@ -4,7 +4,7 @@ Everything beyond the quick start. [Back to the README](../README.md).
 
 ## Changes from original repo
 
-Compared on **December 30, 2026** with [timasoft/immich-analyze](https://github.com/timasoft/immich-analyze) at `1be6b83` (December 27, 2026; latest release v0.8.0). The fork's version is **v1.6.2**; the two number their versions separately. This fork started from v0.6.1 in November 2026 and has been developed separately since, so both have things the other lacks.
+Compared on **December 30, 2026** with [timasoft/immich-analyze](https://github.com/timasoft/immich-analyze) at `1be6b83` (December 27, 2026; latest release v0.8.0). The fork's version is **v1.7.0**; the two number their versions separately. This fork started from v0.6.1 in November 2026 and has been developed separately since, so both have things the other lacks. Every Monday, [a workflow](../.github/workflows/upstream.yml) opens an issue here if the original has changed since. After comparing, update this section and `COMPARED` in that file.
 
 | | Original | This fork |
 |---|---|---|
@@ -26,6 +26,8 @@ Compared on **December 30, 2026** with [timasoft/immich-analyze](https://github.
 | Pausing for Immich's machine learning | Smart Search only. With Immich 4, jobs waiting in a paused queue are waited for too. Needs a key with `job.read` | Smart Search, face detection and OCR; a paused queue isn't waited for. Needs an admin's key with `queue.read` |
 | On-demand HTTP API | The caller waits for the results. A request can name its assets, nothing else | Same request and results. A request can also set the overwrite policy for its assets, or be answered at once (`"wait": false`) |
 | Immich bell notifications | No | Optional |
+| Language of the descriptions | By rewriting the prompt | Its own setting |
+| Comparing models before using one | No | [Try mode](#trying-models), which writes nothing |
 
 **Only in the original:**
 
@@ -40,7 +42,7 @@ For every single change, see the [commit history](https://github.com/upmcplanetr
 
 ## How it works
 
-There are four modes (`IMMICH_ANALYZE_MODE`):
+There are five modes (`IMMICH_ANALYZE_MODE`):
 
 | Mode | What it does |
 |---|---|
@@ -48,6 +50,7 @@ There are four modes (`IMMICH_ANALYZE_MODE`):
 | `batch` | Goes through the whole library once, then exits. |
 | `monitor` | Only watches for new uploads, every `IMMICH_ANALYZE_API_POLL_INTERVAL` seconds. |
 | `api` | Only describes what other programs ask for, see [Describing chosen photos over HTTP](#describing-chosen-photos-over-http). That can also be switched on in `combined` and `monitor` mode. |
+| `try` | Describes a few photos with one or more models, prints the answers and exits. Writes nothing, see [Trying models](#trying-models). |
 
 For each asset, the app:
 
@@ -166,6 +169,7 @@ Values are checked at startup, and a value that can't be understood stops the co
 | `IMMICH_ANALYZE_API_KEY` | Key for a llama.cpp server with authentication, or for OpenRouter (`sk-or-…`) | none |
 | `IMMICH_ANALYZE_MODEL_NAME` | Model name | `qwen3-vl:4b-thinking-q4_K_M` |
 | `IMMICH_ANALYZE_PROMPT` | The prompt (default below) | see below |
+| `IMMICH_ANALYZE_DESCRIPTION_LANGUAGE` | Language of the descriptions, e.g. `German` or `Brazilian Portuguese`, see [Description language](#description-language) | that of the prompt |
 | `IMMICH_ANALYZE_ENRICH_PROMPT` | Add the asset's metadata to the prompt, see [Prompt enrichment](#prompt-enrichment) | `false` |
 | `IMMICH_ANALYZE_LIMIT_TAGS` | With enrichment: the most tag text added to the prompt, in characters (0 = no limit) | `300` |
 | `IMMICH_ANALYZE_THUMBNAIL_SIZE` | Image sent to the model: `thumbnail` (fast), `preview`, or `fullsize` (slow) | `thumbnail` |
@@ -178,7 +182,7 @@ The default prompt is: *Create a detailed description for the image for proper i
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `IMMICH_ANALYZE_MODE` | `combined`, `batch`, `monitor` or `api` | `combined` |
+| `IMMICH_ANALYZE_MODE` | `combined`, `batch`, `monitor`, `api` or `try` | `combined` |
 | `IMMICH_ANALYZE_OVERWRITE_POLICY` | `none`, `missing-ai` or `all`, see [Existing descriptions](#existing-descriptions) | `none` |
 | `IMMICH_ANALYZE_PRESERVE_HUMAN` | With `all`, keep human-written text and replace only the `[AI]` block | `false` |
 | `IMMICH_ANALYZE_DISABLE_AI_WRAPPER` | Store plain text without `[AI]` markers. Later runs can then no longer tell AI text from human text, so it can't be combined with `missing-ai` | `false` |
@@ -207,6 +211,15 @@ The default prompt is: *Create a detailed description for the image for proper i
 | `IMMICH_ANALYZE_API_TOKEN` | Password for the API, at least 16 characters. Setting it switches the API on in `combined`, `monitor` and `api` mode; `api` mode needs it | none (off) |
 | `IMMICH_ANALYZE_API_BIND` | Address and port it listens on | `0.0.0.0:8080` |
 | `IMMICH_ANALYZE_API_MAX_ASSETS` | Most assets asked for and not finished yet, over all requests | `100` |
+
+**Try mode** (see [Trying models](#trying-models))
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `IMMICH_ANALYZE_TRY_ALBUM` | Album to take photos from: its link in Immich, its ID or its name | none |
+| `IMMICH_ANALYZE_TRY_FROM` / `_TRY_TO` | First and last day the photos were taken, e.g. `2024-07-01`, in the `TZ` time zone. One of them is enough | none |
+| `IMMICH_ANALYZE_TRY_MODELS` | Models to compare, separated by commas | `IMMICH_ANALYZE_MODEL_NAME` |
+| `IMMICH_ANALYZE_TRY_COUNT` | How many photos, 1 to 100 | `5` |
 
 **State**
 
@@ -264,6 +277,7 @@ Create the key in Immich under *Account Settings → API Keys*. It needs:
 | `asset.update` | Write the descriptions |
 | `user.read` (recommended) | Show whose photo each log line is about, and find the admin for notifications |
 | `notification.create` (optional, admin key only) | Only for [Immich notifications](#immich-notifications) |
+| `album.read` (optional) | Only to find an album by its name in [try mode](#trying-models) |
 | `queue.read` (optional, admin key only) | Only for [pausing for Immich's machine learning](#pausing-for-immichs-machine-learning). Before Immich 2.4 it is `job.read` |
 
 The first three are checked at startup. A key that lacks one is reported and its assets are left out, because an analysis whose result can't be written is wasted. If no key has all three, the app stops.
@@ -294,6 +308,47 @@ In short:
 - **Redo all AI descriptions with a new model or prompt, and keep captions:** `all` with `IMMICH_ANALYZE_PRESERVE_HUMAN=true`.
 
 Some providers refuse certain images for good (for example a `PROHIBITED_CONTENT` content-policy block). Such an asset gets the description `[AI] IMMICH-ANALYZE:BLOCKED: <reason> [/AI]`, so it isn't sent again on every run. To try it again, use `all` or delete that description in Immich.
+
+## Trying models
+
+Before a model or prompt goes over the whole library, `IMMICH_ANALYZE_MODE=try` shows what it makes of a few photos. It picks some from an album or a date range, spread over all that match, asks every model about the same photos, prints the answers next to each other with the time each took, and exits. Nothing is written to Immich, and photos that have a description are used too.
+
+It can run inside the container that is already running, which carries on with its work:
+
+```bash
+podman exec \
+  -e IMMICH_ANALYZE_MODE=try \
+  -e IMMICH_ANALYZE_TRY_ALBUM="https://photos.example.com/albums/7f1e4a52-…" \
+  -e IMMICH_ANALYZE_TRY_MODELS="qwen3-vl:4b-thinking-q4_K_M,gemma3:12b" \
+  immich-analyze entrypoint.sh
+```
+
+```
+INFO  Asset 1 of 5: IMG_2041.jpg, taken 2024-07-03
+    http://immich-server:2283/photos/0b9e1f2c-…
+
+    In Immich now: (no description)
+
+    qwen3-vl:4b-thinking-q4_K_M (21s): A cat on a red sofa…
+
+    gemma3:12b (9s): A tabby cat asleep…
+INFO  Result of the trial:
+    qwen3-vl:4b-thinking-q4_K_M: 5 of 5 described, 18s each on average
+    gemma3:12b: 5 of 5 described, 8s each on average
+    Nothing was written to Immich.
+```
+
+- All other settings apply as usual, so a prompt, a language, `IMMICH_ANALYZE_ENRICH_PROMPT` or a thumbnail size can be tried the same way: add it with another `-e`.
+- For dates instead of an album, use `-e IMMICH_ANALYZE_TRY_FROM=2024-07-01 -e IMMICH_ANALYZE_TRY_TO=2024-07-31`. Both together work too.
+- An album's name works as well, if a key has the `album.read` permission.
+- All models must be on the AI hosts already (`ollama pull …`). One that isn't is reported and left out. The time of the first photo includes loading the model.
+- With OpenRouter, every answer costs money: photos × models.
+
+## Description language
+
+Models answer in the language of the prompt, so the default gives English. `IMMICH_ANALYZE_DESCRIPTION_LANGUAGE=German` adds *Write the whole answer in German.* to the end of any prompt. Use the language you search in: Immich finds words in descriptions as they are written.
+
+Small models may still slip into English, or write less in other languages; [try it](#trying-models) first. Descriptions that exist already stay as they are. To redo them, see [Existing descriptions](#existing-descriptions). A new language counts as a changed prompt, so an `all` pass starts over.
 
 ## Describing chosen photos over HTTP
 

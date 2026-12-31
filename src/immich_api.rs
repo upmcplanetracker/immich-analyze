@@ -4,7 +4,7 @@ use crate::{
     error::{AnalysisError, Subject},
     health::{mark_activity, sleep_with_heartbeat},
     smart_search::{Pause, Work, jobs_left},
-    utils::{default_headers, excerpt, format_error_chain, without_login},
+    utils::{closest_name, default_headers, excerpt, format_error_chain, without_login},
 };
 use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -17,7 +17,7 @@ use reqwest::{
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicI64, Ordering},
@@ -106,6 +106,15 @@ pub struct PendingAsset {
     pub id: Uuid,
     /// Upload time, when the server reports it.
     pub created_at: Option<DateTime<Utc>>,
+}
+
+/// One album from `GET /api/albums` (only the fields used).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AlbumInfo {
+    id: Uuid,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    album_name: String,
 }
 
 /// Person info from Immich API (subset of `PersonWithFacesResponseDto`).
@@ -240,6 +249,27 @@ struct Selection<'a> {
     /// Only assets this overwrite policy would analyze, going by their description. Needs an
     /// Immich that lists by cursor; older ones return every asset.
     needed_by: OverwritePolicy,
+    /// Only assets in this album.
+    album: Option<Uuid>,
+    /// Only assets taken from this ISO 8601 time on, and up to this one.
+    taken: (Option<&'a str>, Option<&'a str>),
+}
+
+impl<'a> Selection<'a> {
+    /// Every asset uploaded since `since` that `needed_by` would analyze.
+    const fn uploaded(since: Option<&'a str>, needed_by: OverwritePolicy) -> Self {
+        Self {
+            since,
+            needed_by,
+            album: None,
+            taken: (None, None),
+        }
+    }
+
+    /// Whether this is only a part of the library, chosen by album or by date taken.
+    const fn is_part(&self) -> bool {
+        self.album.is_some() || self.taken.0.is_some() || self.taken.1.is_some()
+    }
 }
 
 /// The search conditions, one of which holds for every description `policy` would analyze;
@@ -290,6 +320,15 @@ impl PagePosition {
                 if let Some(cutoff) = selection.since {
                     fields.insert("createdAfter".to_owned(), cutoff.into());
                 }
+                if let Some(album) = selection.album {
+                    fields.insert("albumIds".to_owned(), serde_json::json!([album]));
+                }
+                if let Some(from) = selection.taken.0 {
+                    fields.insert("takenAfter".to_owned(), from.into());
+                }
+                if let Some(to) = selection.taken.1 {
+                    fields.insert("takenBefore".to_owned(), to.into());
+                }
             }
             Self::Cursor(cursor) => {
                 let mut filter = serde_json::json!({ "trashedAt": { "eq": null } });
@@ -297,6 +336,18 @@ impl PagePosition {
                     if let Some(cutoff) = selection.since {
                         conditions
                             .insert("createdAt".to_owned(), serde_json::json!({ "gte": cutoff }));
+                    }
+                    if let Some(album) = selection.album {
+                        conditions
+                            .insert("albumIds".to_owned(), serde_json::json!({ "any": [album] }));
+                    }
+                    let bounds: serde_json::Map<String, Value> =
+                        [("gte", selection.taken.0), ("lte", selection.taken.1)]
+                            .into_iter()
+                            .filter_map(|(bound, time)| Some((bound.to_owned(), time?.into())))
+                            .collect();
+                    if !bounds.is_empty() {
+                        conditions.insert("takenAt".to_owned(), bounds.into());
                     }
                     if let Some(any_of) = description_conditions(selection.needed_by) {
                         conditions.insert("or".to_owned(), any_of);
@@ -1614,8 +1665,8 @@ impl ApiProvider {
     /// Returns [`AnalysisError::InvalidConfig`] when the search URL cannot be built, and the
     /// last key's error when every key's listing failed.
     pub async fn list_assets(&self, since: Option<&str>) -> Result<AssetListing, AnalysisError> {
-        self.list_with_cutoffs(since, &HashMap::new(), OverwritePolicy::All)
-            .await
+        let selection = Selection::uploaded(since, OverwritePolicy::All);
+        self.list_with_cutoffs(selection, &HashMap::new()).await
     }
 
     /// Lists the library for a pass with `policy`: from Immich 3.2 on only the assets the policy
@@ -1628,7 +1679,116 @@ impl ApiProvider {
         &self,
         policy: OverwritePolicy,
     ) -> Result<AssetListing, AnalysisError> {
-        self.list_with_cutoffs(None, &HashMap::new(), policy).await
+        let selection = Selection::uploaded(None, policy);
+        self.list_with_cutoffs(selection, &HashMap::new()).await
+    }
+
+    /// Lists the assets in `album` that were taken between two ISO 8601 times (both included),
+    /// described or not. Partners' assets are included: this is for reading only.
+    ///
+    /// # Errors
+    /// Same as [`Self::list_assets`]. With an album, keys that cannot see it do not count.
+    pub async fn list_part(
+        &self,
+        album: Option<Uuid>,
+        taken_from: Option<&str>,
+        taken_to: Option<&str>,
+    ) -> Result<Vec<AssetRef>, AnalysisError> {
+        let selection = Selection {
+            album,
+            taken: (taken_from, taken_to),
+            ..Selection::uploaded(None, OverwritePolicy::All)
+        };
+        self.list_with_cutoffs(selection, &HashMap::new())
+            .await
+            .map(|listing| listing.assets)
+    }
+
+    /// The ID of the album called `name` (upper and lower case alike), over all keys.
+    ///
+    /// # Errors
+    /// Returns [`AnalysisError::InvalidConfig`] when there is no such album, more than one, or no
+    /// key may list albums (`album.read`), and the last error when Immich answers no key.
+    pub async fn find_album(&self, name: &str) -> Result<Uuid, AnalysisError> {
+        let url = self.endpoint("/api/albums")?;
+        let mut albums: BTreeMap<Uuid, String> = BTreeMap::new();
+        let mut failure = None;
+        for client in &self.clients {
+            match self
+                .retry_transient(|| self.albums_of_key(client, &url))
+                .await
+            {
+                Ok(found) => albums.extend(
+                    found
+                        .into_iter()
+                        .map(|album| (album.id, album.album_name.trim().to_owned())),
+                ),
+                Err(err) => failure = Some(err),
+            }
+        }
+        let matching: Vec<String> = albums
+            .iter()
+            .filter(|(_, title)| title.to_lowercase() == name.trim().to_lowercase())
+            .map(|(id, _)| id.to_string())
+            .collect();
+        let problem = match (matching.as_slice(), failure) {
+            ([id], _) => {
+                return Uuid::parse_str(id).map_err(|err| AnalysisError::InvalidConfig {
+                    error: err.to_string(),
+                });
+            }
+            (
+                [],
+                Some(AnalysisError::HttpError {
+                    status: StatusCode::FORBIDDEN,
+                    ..
+                }),
+            ) => {
+                "finding an album by its name needs the permission album.read on the API key; or use the link of the album in Immich".to_owned()
+            }
+            ([], Some(err)) => return Err(err),
+            ([], None) => {
+                let titles: Vec<String> = albums.into_values().collect();
+                closest_name(name, &titles).map_or_else(
+                    || format!("Immich has no album called {name:?}"),
+                    |title| {
+                        format!("Immich has no album called {name:?}; did you mean {title:?}?")
+                    },
+                )
+            }
+            (several, _) => format!(
+                "Immich has {} albums called {name:?}; use the ID of one of them: {}",
+                several.len(),
+                several.join(", ")
+            ),
+        };
+        Err(AnalysisError::InvalidConfig { error: problem })
+    }
+
+    async fn albums_of_key(
+        &self,
+        client: &Client,
+        url: &Url,
+    ) -> Result<Vec<AlbumInfo>, AnalysisError> {
+        let response = client.get(url.clone()).send().await.map_err(|err| {
+            AnalysisError::ImmichConnectionError {
+                asset_id: None,
+                error: format_error_chain(&err),
+            }
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            let answer = read_error_body(response).await;
+            if is_unserved(status, &answer) {
+                return Err(not_immich(None, status, &answer));
+            }
+            return Err(AnalysisError::HttpError {
+                status,
+                subject: Subject::AlbumsList,
+                response: excerpt(&answer),
+            });
+        }
+        read_json(response, Subject::AlbumsList).await
     }
 
     /// Lists assets created after `since`, or after a key's own cutoff in `key_cutoffs` (by key
@@ -1641,16 +1801,20 @@ impl ApiProvider {
         since: &str,
         key_cutoffs: &HashMap<usize, String>,
     ) -> Result<AssetListing, AnalysisError> {
-        self.list_with_cutoffs(Some(since), key_cutoffs, OverwritePolicy::All)
-            .await
+        let selection = Selection::uploaded(Some(since), OverwritePolicy::All);
+        self.list_with_cutoffs(selection, key_cutoffs).await
     }
 
     async fn list_with_cutoffs(
         &self,
-        since: Option<&str>,
+        wanted: Selection<'_>,
         key_cutoffs: &HashMap<usize, String>,
-        policy: OverwritePolicy,
     ) -> Result<AssetListing, AnalysisError> {
+        let Selection {
+            since,
+            needed_by: policy,
+            ..
+        } = wanted;
         let search_url = self.endpoint("/api/search/metadata")?;
         if self.version_stale.load(Ordering::Relaxed) {
             self.detect_version().await;
@@ -1669,7 +1833,7 @@ impl ApiProvider {
             }
             let selection = Selection {
                 since: key_cutoffs.get(&key).map(String::as_str).or(since),
-                needed_by: policy,
+                ..wanted
             };
             match self
                 .list_assets_for_key(client, &search_url, selection)
@@ -1689,7 +1853,7 @@ impl ApiProvider {
                     let new = self.record_listing(
                         key,
                         &key_listing.assets,
-                        since.is_none() && !filtered,
+                        since.is_none() && !filtered && !wanted.is_part(),
                         &mut seen,
                         &mut listing.assets,
                     );
@@ -1716,6 +1880,15 @@ impl ApiProvider {
                     } else {
                         debug!("{summary}");
                     }
+                }
+                Err(err) if wanted.album.is_some() && err.is_no_access() => {
+                    debug!(
+                        "Immich key #{} cannot see the album: {}",
+                        self.key_label(key),
+                        err.user_message()
+                    );
+                    listing.failed_keys.push(key);
+                    last_error = Some(err);
                 }
                 Err(err) => {
                     self.version_stale.store(true, Ordering::Relaxed);
@@ -1761,6 +1934,9 @@ impl ApiProvider {
         }
         listing.pending = pending;
 
+        if wanted.is_part() {
+            return Ok(listing);
+        }
         let unwritable = self.drop_unwritable(&mut listing.assets);
         if unwritable > 0 && since.is_none() {
             warn!(

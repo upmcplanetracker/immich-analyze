@@ -5,17 +5,17 @@ use immich_analyze::{
     api::{self, Api},
     args::{Args, OverwritePolicy},
     asset_processing::{BATCH_RETRY_WAITS, display_results, process_assets_with_retry_rounds},
-    circuit_breaker::BreakerConfig,
     config::MonitorConfig,
     health, heartbeat,
-    host_manager::HostManager,
+    host_manager::{HostManager, MODEL_CHECK_WAIT},
     immich_api::{ApiProvider, AssetRef},
     monitor::{self, StartState},
     notify,
     progress::format_duration,
     slots::Slots,
     state::{Checkpoint, StateDir, needs_checkpoint, pass_fingerprint},
-    utils::{default_headers, format_error_chain, hide_in_logs, init_logger, validate_args},
+    trial,
+    utils::{format_error_chain, hide_in_logs, init_logger, validate_args},
 };
 use log::{error, info, warn};
 use tokio::{
@@ -60,8 +60,14 @@ async fn start() -> Result<(), Box<dyn Error>> {
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
 
-    // Start health check HTTP server for Docker HEALTHCHECK
-    let health_port = args.health_port;
+    // Start health check HTTP server for Docker HEALTHCHECK. Try mode is often started inside the
+    // running container, where the port is taken.
+    let health_port =
+        if args.try_out && std::net::TcpListener::bind(("127.0.0.1", args.health_port)).is_err() {
+            0
+        } else {
+            args.health_port
+        };
     let stale_after = health::stale_after(args.timeout.max(args.immich_timeout));
     tokio::spawn(async move {
         health::start_health_server(health_port, stale_after).await;
@@ -92,15 +98,20 @@ struct Persistence {
     lock: Option<File>,
 }
 
-/// First wait before the startup model check is repeated; doubles from there.
-const MODEL_CHECK_WAIT: Duration = Duration::from_secs(5);
-
 /// First wait before a failed Immich request is sent again; doubles from there.
 const IMMICH_RETRY_BASE: Duration = Duration::from_secs(2);
 
 /// Opens `--state-dir` (failing fast when it is unusable) and, for policy `all`, the pass
 /// checkpoint. Without a state directory, warns about what a restart would cost.
 fn open_persistence(args: &Args) -> Result<Persistence, Box<dyn Error>> {
+    if args.try_out {
+        // Writes nothing, and must run next to the instance that uses the directory.
+        return Ok(Persistence {
+            state_dir: None,
+            checkpoint: None,
+            lock: None,
+        });
+    }
     let Some(dir) = &args.state_dir else {
         if args.monitor {
             warn!(
@@ -202,41 +213,24 @@ async fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         provider.resolve_key_names().await;
         provider.check_key_permissions().await?;
         provider.check_smart_search_wait().await;
-        if args.immich_notifications && !args.monitor {
+        if args.immich_notifications && !args.monitor && !args.try_out {
             notify::log_notification_setup(&provider);
         }
         Arc::new(provider)
     };
 
+    if args.try_out {
+        return trial::run(args, &immich_api_provider).await;
+    }
+
     // Waiting for an AI host below can take a while; uploads made meanwhile count as new.
     let connected_at = immich_api_provider.server_now();
 
-    let http_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(args.timeout))
-        .default_headers(default_headers())
-        .build()?;
-    // Zero would hammer a host that refuses connections as fast as the CPU allows.
-    let retry_delay = Duration::from_secs(args.retry_delay_seconds.max(1));
-    let host_manager = Arc::new(
-        HostManager::new(
-            args.hosts.clone(),
-            args.interface,
-            http_client,
-            args.model_name.clone(),
-            args.timeout,
-            NonZeroU32::new(args.max_retries),
-            retry_delay,
-            Duration::from_secs(args.unavailable_duration),
-            args.api_key.clone(),
-            args.max_image_size,
-        )
-        .with_breaker_config(BreakerConfig {
-            failure_threshold: args.breaker_failure_threshold,
-            base_cooldown: Duration::from_secs(args.unavailable_duration),
-            max_cooldown: Duration::from_secs(args.breaker_max_cooldown).max(retry_delay),
-            rate_limit_backoff: retry_delay,
-        }),
-    );
+    let host_manager = Arc::new(HostManager::from_args(
+        args,
+        &args.model_name,
+        NonZeroU32::new(args.max_retries),
+    )?);
 
     if !args.no_preflight_model_check
         && let Err(err) = host_manager.wait_for_model(MODEL_CHECK_WAIT).await

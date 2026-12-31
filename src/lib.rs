@@ -13,7 +13,8 @@
 //!
 //! The main entry points are [`asset_processing::process_assets_concurrently`] for batches,
 //! [`monitor::run`] for watching newly added assets and [`api::serve`] for assets asked for over
-//! HTTP; [`args::Args`] holds the configuration for all of them.
+//! HTTP; [`trial::run`] compares models without writing anything. [`args::Args`] holds the
+//! configuration for all of them.
 //!
 //! All modules are public so the individual pieces can be reused, but treat everything below the
 //! entry points as internal: those APIs may change in any release without a major version bump.
@@ -35,6 +36,7 @@ pub mod prompt_enricher;
 pub mod slots;
 pub mod smart_search;
 pub mod state;
+pub mod trial;
 pub mod utils;
 
 /// Version of this build, as shown by `--version` and sent in the User-Agent header.

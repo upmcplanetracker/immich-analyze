@@ -391,6 +391,7 @@ pub fn validate_args(args: &crate::args::Args) -> Result<(), Box<dyn Error>> {
             );
         }
         validate_api_settings(args)?;
+        validate_try_settings(args)?;
         for host in &args.hosts {
             // `ollama:11434` parses as a URL with the scheme `ollama`; every request to it
             // would fail and be retried forever.
@@ -408,6 +409,29 @@ pub fn validate_args(args: &crate::args::Args) -> Result<(), Box<dyn Error>> {
     }
 }
 
+/// Checks the settings of `--try`.
+fn validate_try_settings(args: &crate::args::Args) -> Result<(), String> {
+    let selects = args.try_album.is_some() || args.try_from.is_some() || args.try_to.is_some();
+    if !args.try_out {
+        if selects || !args.try_models.is_empty() {
+            warn!("The IMMICH_ANALYZE_TRY_... settings only work with IMMICH_ANALYZE_MODE=try");
+        }
+        return Ok(());
+    }
+    if !selects {
+        return Err(
+            "Mode try needs to know which photos: set IMMICH_ANALYZE_TRY_ALBUM (link, ID or name of an album), or IMMICH_ANALYZE_TRY_FROM and _TRY_TO (dates like 2024-07-01)"
+                .to_owned(),
+        );
+    }
+    match (args.try_from, args.try_to) {
+        (Some(from), Some(to)) if from > to => Err(format!(
+            "IMMICH_ANALYZE_TRY_FROM ({from}) is after IMMICH_ANALYZE_TRY_TO ({to})"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Checks the settings of the HTTP API.
 fn validate_api_settings(args: &crate::args::Args) -> Result<(), String> {
     match &args.api_token {
@@ -419,7 +443,7 @@ fn validate_api_settings(args: &crate::args::Args) -> Result<(), String> {
             "IMMICH_ANALYZE_API_TOKEN is too short: use at least {} characters, for example the output of `openssl rand -hex 32`",
             crate::api::MIN_TOKEN_LENGTH
         )),
-        Some(_) if !args.api && !args.monitor && !args.combined => {
+        Some(_) if !args.api && !args.monitor && !args.combined && !args.try_out => {
             warn!(
                 "IMMICH_ANALYZE_API_TOKEN has no effect in batch mode, which stops when the library is done; the HTTP API stays off"
             );

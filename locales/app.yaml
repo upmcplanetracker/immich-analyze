@@ -121,6 +121,8 @@ error.empty_file:
   en: " Empty file: %{asset_id}"
 error.http_error_with_details_for_assets_list:
   en: " HTTP error %{status} for assets list. Response: %{response}"
+error.http_error_with_details_for_albums_list:
+  en: " HTTP error %{status} for albums list. Response: %{response}"
 error.http_error_with_details_for_models_list:
   en: " HTTP error %{status} for models list. Response: %{response}"
 error.http_error_with_details_for_test_completion:
@@ -133,6 +135,8 @@ error.empty_response:
   en: " Model returned empty description for asset %{asset_id}"
 error.json_parsing_with_details_for_assets_list:
   en: " JSON parsing error for assets list: %{error}"
+error.json_parsing_with_details_for_albums_list:
+  en: " JSON parsing error for albums list: %{error}"
 error.json_parsing_with_details_for_models_list:
   en: " JSON parsing error for models list: %{error}"
 error.json_parsing_with_details_for_test_completion:
