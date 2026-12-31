@@ -16,19 +16,19 @@ use wiremock::{
     matchers::{header, method, path},
 };
 
-const ERIC: Uuid = Uuid::from_u128(0x1000);
+const ANNA: Uuid = Uuid::from_u128(0x1000);
 const MARIA: Uuid = Uuid::from_u128(0x2000);
-const ADMIN_KEY: &str = "key-eric";
+const ADMIN_KEY: &str = "key-anna";
 const USER_KEY: &str = "key-maria";
-const ASSET_ERIC: Uuid = Uuid::from_u128(0x1001);
+const ASSET_ANNA: Uuid = Uuid::from_u128(0x1001);
 const ASSET_MARIA: Uuid = Uuid::from_u128(0x2001);
 const ASSET_MARIA_B: Uuid = Uuid::from_u128(0x2002);
 
 fn users() -> Vec<KeyUser> {
     vec![
         KeyUser {
-            id: ERIC,
-            name: Some("Eric".to_owned()),
+            id: ANNA,
+            name: Some("Anna".to_owned()),
             is_admin: true,
         },
         KeyUser {
@@ -52,9 +52,9 @@ const PASS: Duration = Duration::from_mins(245);
 
 #[test]
 fn each_user_gets_their_own_count_and_the_admin_gets_the_totals() {
-    let per_user = BTreeMap::from([(ERIC, counts(812, 0, 4000)), (MARIA, counts(391, 3, 900))]);
+    let per_user = BTreeMap::from([(ANNA, counts(812, 0, 4000)), (MARIA, counts(391, 3, 900))]);
 
-    let sent = batch_notifications(&per_user, &users(), Some(ERIC), PASS);
+    let sent = batch_notifications(&per_user, &users(), Some(ANNA), PASS);
 
     assert_eq!(sent.len(), 2);
     let maria = sent.iter().find(|n| n.user_id == MARIA).expect("Maria");
@@ -66,74 +66,74 @@ fn each_user_gets_their_own_count_and_the_admin_gets_the_totals() {
     assert_eq!(maria.level, "warning", "her own count includes failures");
     assert_eq!(maria.kind, "Custom");
 
-    let eric = sent.iter().find(|n| n.user_id == ERIC).expect("Eric");
+    let anna = sent.iter().find(|n| n.user_id == ANNA).expect("Anna");
     assert_eq!(
-        eric.description,
-        "812 of your photos and videos got an AI description. All users: 1203 described, 3 failed (Eric: 812, Maria: 391). The pass took 4h 05m."
+        anna.description,
+        "812 of your photos and videos got an AI description. All users: 1203 described, 3 failed (Anna: 812, Maria: 391). The pass took 4h 05m."
     );
     assert_eq!(
-        eric.level, "warning",
+        anna.level, "warning",
         "the admin's level follows the totals"
     );
 }
 
 #[test]
 fn nothing_is_sent_when_no_asset_changed() {
-    let per_user = BTreeMap::from([(ERIC, counts(0, 2, 4000)), (MARIA, counts(0, 0, 900))]);
+    let per_user = BTreeMap::from([(ANNA, counts(0, 2, 4000)), (MARIA, counts(0, 0, 900))]);
     assert_eq!(
-        batch_notifications(&per_user, &users(), Some(ERIC), PASS),
+        batch_notifications(&per_user, &users(), Some(ANNA), PASS),
         Vec::new()
     );
 }
 
 #[test]
 fn users_without_changes_are_left_out_but_the_admin_still_hears_about_others() {
-    let per_user = BTreeMap::from([(ERIC, counts(0, 0, 4000)), (MARIA, counts(5, 0, 900))]);
+    let per_user = BTreeMap::from([(ANNA, counts(0, 0, 4000)), (MARIA, counts(5, 0, 900))]);
 
-    let sent = batch_notifications(&per_user, &users(), Some(ERIC), PASS);
+    let sent = batch_notifications(&per_user, &users(), Some(ANNA), PASS);
 
     assert_eq!(sent.len(), 2);
-    let eric = sent.iter().find(|n| n.user_id == ERIC).expect("Eric");
+    let anna = sent.iter().find(|n| n.user_id == ANNA).expect("Anna");
     assert_eq!(
-        eric.description,
+        anna.description,
         "None of your photos and videos changed. All users: 5 described, 0 failed (Maria: 5). The pass took 4h 05m."
     );
-    assert_eq!(eric.level, "success");
+    assert_eq!(anna.level, "success");
 }
 
 #[test]
 fn a_single_user_gets_no_redundant_totals() {
-    let per_user = BTreeMap::from([(ERIC, counts(42, 0, 10))]);
+    let per_user = BTreeMap::from([(ANNA, counts(42, 0, 10))]);
 
-    let sent = batch_notifications(&per_user, &users(), Some(ERIC), Duration::from_secs(90));
+    let sent = batch_notifications(&per_user, &users(), Some(ANNA), Duration::from_secs(90));
 
     assert_eq!(sent.len(), 1);
-    let eric = sent.first().expect("one");
+    let anna = sent.first().expect("one");
     assert_eq!(
-        eric.description,
+        anna.description,
         "42 of your photos and videos got an AI description. The pass took 1m 30s."
     );
-    assert_eq!(eric.level, "success");
+    assert_eq!(anna.level, "success");
 }
 
 #[test]
 fn unknown_users_are_named_by_their_id() {
     let stranger = Uuid::parse_str("abcdef12-0000-4000-8000-000000000000").expect("uuid");
-    let per_user = BTreeMap::from([(ERIC, counts(1, 0, 0)), (stranger, counts(2, 0, 0))]);
+    let per_user = BTreeMap::from([(ANNA, counts(1, 0, 0)), (stranger, counts(2, 0, 0))]);
 
-    let sent = batch_notifications(&per_user, &users(), Some(ERIC), PASS);
+    let sent = batch_notifications(&per_user, &users(), Some(ANNA), PASS);
 
-    let eric = sent.iter().find(|n| n.user_id == ERIC).expect("Eric");
+    let anna = sent.iter().find(|n| n.user_id == ANNA).expect("Anna");
     assert!(
-        eric.description.contains("(Eric: 1, user abcdef12: 2)"),
+        anna.description.contains("(Anna: 1, user abcdef12: 2)"),
         "{}",
-        eric.description
+        anna.description
     );
 }
 
 async fn mount_users(server: &MockServer) {
     for (key, id, name, admin) in [
-        (ADMIN_KEY, ERIC, "Eric", true),
+        (ADMIN_KEY, ANNA, "Anna", true),
         (USER_KEY, MARIA, "Maria", false),
     ] {
         Mock::given(method("GET"))
@@ -178,7 +178,7 @@ fn described(asset_id: Uuid) -> (String, Result<ImageAnalysisResult, AnalysisErr
 async fn notifications_are_posted_with_the_admin_key() {
     let server = MockServer::start().await;
     mount_users(&server).await;
-    mount_listing(&server, ADMIN_KEY, &[(ASSET_ERIC, ERIC)]).await;
+    mount_listing(&server, ADMIN_KEY, &[(ASSET_ANNA, ANNA)]).await;
     mount_listing(
         &server,
         USER_KEY,
@@ -200,7 +200,7 @@ async fn notifications_are_posted_with_the_admin_key() {
     assert_eq!(provider.admin_key(), Some(0));
 
     let results = vec![
-        described(ASSET_ERIC),
+        described(ASSET_ANNA),
         described(ASSET_MARIA),
         (
             ASSET_MARIA_B.to_string(),
@@ -211,7 +211,7 @@ async fn notifications_are_posted_with_the_admin_key() {
     ];
     assert_eq!(
         counts_per_user(&results, &provider),
-        BTreeMap::from([(ERIC, counts(1, 0, 0)), (MARIA, counts(1, 0, 1))])
+        BTreeMap::from([(ANNA, counts(1, 0, 0)), (MARIA, counts(1, 0, 1))])
     );
 
     send_batch_notifications(&results, &provider, PASS).await;
@@ -234,8 +234,8 @@ async fn notifications_are_posted_with_the_admin_key() {
     assert!(
         posted
             .iter()
-            .any(|body| body.get("userId") == Some(&json!(ERIC))),
-        "Eric notified"
+            .any(|body| body.get("userId") == Some(&json!(ANNA))),
+        "Anna notified"
     );
 }
 
@@ -281,9 +281,9 @@ async fn a_refused_notification_is_an_http_error() {
     provider.resolve_key_names().await;
 
     let notification = batch_notifications(
-        &BTreeMap::from([(ERIC, counts(1, 0, 0))]),
+        &BTreeMap::from([(ANNA, counts(1, 0, 0))]),
         &users(),
-        Some(ERIC),
+        Some(ANNA),
         PASS,
     );
     let err = provider

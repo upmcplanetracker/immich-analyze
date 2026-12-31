@@ -2,6 +2,13 @@
 
 Breaking changes and security fixes, newest first. For everything else, see the [releases](https://github.com/upmcplanetracker/immich-analyze/releases).
 
+## v1.7.1
+
+No breaking changes, and the app works as before.
+
+- The weekly issue "The original has changed" no longer comes back after you closed it, just because a bot committed something to the original.
+- The tests use made-up names and addresses.
+
 ## v1.7.0
 
 No breaking changes. Nothing changes unless you use the new settings.

@@ -434,7 +434,7 @@ async fn key_labels_show_the_user_name_when_the_key_may_read_it() {
     Mock::given(method("GET"))
         .and(path("/api/users/me"))
         .and(header("x-api-key", KEY_ONE))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "name": "Eric" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "name": "Anna" })))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -451,7 +451,7 @@ async fn key_labels_show_the_user_name_when_the_key_may_read_it() {
     assert_eq!(provider.key_label(0), "1", "unnamed before resolving");
 
     provider.resolve_key_names().await;
-    assert_eq!(provider.key_label(0), "1 (Eric)");
+    assert_eq!(provider.key_label(0), "1 (Anna)");
     assert_eq!(provider.key_label(1), "2", "falls back to the plain number");
     assert_eq!(
         provider.key_label(7),
@@ -460,12 +460,12 @@ async fn key_labels_show_the_user_name_when_the_key_may_read_it() {
     );
 }
 
-/// Mounts `/api/users/me` so key #1 is "Eric" and key #2 lacks `user.read` (stays unnamed).
+/// Mounts `/api/users/me` so key #1 is "Anna" and key #2 lacks `user.read` (stays unnamed).
 async fn mount_user_names(server: &MockServer) {
     Mock::given(method("GET"))
         .and(path("/api/users/me"))
         .and(header("x-api-key", KEY_ONE))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "name": "Eric" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "name": "Anna" })))
         .mount(server)
         .await;
     Mock::given(method("GET"))
@@ -500,7 +500,7 @@ async fn asset_labels_name_the_owning_key() {
 
     assert_eq!(
         provider.asset_label(&ASSET_ONE),
-        format!("[Eric] {ASSET_ONE}")
+        format!("[Anna] {ASSET_ONE}")
     );
     assert_eq!(
         provider.asset_label(&ASSET_TWO),
@@ -577,7 +577,7 @@ async fn batch_results_are_counted_per_key() {
     let per_owner = counts_per_owner(&results, &provider);
 
     assert_eq!(
-        per_owner.get("Eric"),
+        per_owner.get("Anna"),
         Some(&RunCounts {
             skipped: 1,
             ..RunCounts::default()
