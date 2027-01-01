@@ -1,5 +1,6 @@
 # ---- Stage 1: build ---------------------------------------------------------
-FROM rust:1.100-alpine AS builder
+# Pinned to a digest, so a build only uses a base image that was in a pull request. Dependabot keeps it current.
+FROM rust:1.100-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS builder
 
 # C toolchain for the crates that compile native code (aws-lc-sys, via rustls).
 # TLS is rustls only, so no OpenSSL headers are needed.
@@ -34,7 +35,7 @@ RUN touch src/main.rs src/lib.rs && \
     cargo build --release --locked
 
 # ---- Stage 2: runtime -------------------------------------------------------
-FROM alpine:3.25
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 # bash: entrypoint.sh
 # ca-certificates: TLS trust store for HTTPS Immich / AI endpoints

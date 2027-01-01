@@ -2,6 +2,13 @@
 
 Breaking changes and security fixes, newest first. For everything else, see the [releases](https://github.com/upmcplanetracker/immich-analyze/releases).
 
+## v1.7.2
+
+No breaking changes, and the app works as before.
+
+- The base images are pinned to a digest, so a new build can't pick up a changed one unnoticed. Dependabot proposes the updates.
+- Dependabot waits a week before it proposes a new version, because hijacked releases are usually found within days. Security updates do not wait.
+
 ## v1.7.1
 
 No breaking changes, and the app works as before.

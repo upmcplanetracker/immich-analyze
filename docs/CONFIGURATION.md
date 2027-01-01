@@ -4,7 +4,7 @@ Everything beyond the quick start. [Back to the README](../README.md).
 
 ## Changes from original repo
 
-Compared on **December 30, 2026** with [timasoft/immich-analyze](https://github.com/timasoft/immich-analyze) at `1be6b83` (December 27, 2026; latest release v0.8.0). The fork's version is **v1.7.1**; the two number their versions separately. This fork started from v0.6.1 in November 2026 and has been developed separately since, so both have things the other lacks. Every Monday, [a workflow](../.github/workflows/upstream.yml) opens an issue here if the original has changed since. After comparing, update this section and `COMPARED` in that file.
+Compared on **December 30, 2026** with [timasoft/immich-analyze](https://github.com/timasoft/immich-analyze) at `1be6b83` (December 27, 2026; latest release v0.8.0). The fork's version is **v1.7.2**; the two number their versions separately. This fork started from v0.6.1 in November 2026 and has been developed separately since, so both have things the other lacks. Every Monday, [a workflow](../.github/workflows/upstream.yml) opens an issue here if the original has changed since. After comparing, update this section and `COMPARED` in that file.
 
 | | Original | This fork |
 |---|---|---|
