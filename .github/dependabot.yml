@@ -10,6 +10,9 @@ updates:
       day: "monday"
       time: "06:00"
       timezone: "America/New_York"
+    # New versions wait a week: hijacked releases are usually found within days. Security updates do not wait.
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 10
     commit-message:
       prefix: "deps(cargo)"
@@ -25,6 +28,8 @@ updates:
       day: "monday"
       time: "06:00"
       timezone: "America/New_York"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 10
     commit-message:
       prefix: "deps(docker)"
@@ -40,6 +45,8 @@ updates:
       day: "monday"
       time: "06:00"
       timezone: "America/New_York"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 10
     commit-message:
       prefix: "deps(actions)"
